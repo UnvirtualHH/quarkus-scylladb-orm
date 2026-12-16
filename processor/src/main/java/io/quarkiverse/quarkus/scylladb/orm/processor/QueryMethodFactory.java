@@ -72,6 +72,8 @@ final class QueryMethodFactory {
     private static final Pattern SAFE_ORDER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*\\s+(ASC|DESC)$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SAFE_INTEGER_PATTERN = Pattern.compile("^\\d+$");
+    // For a structural parameter of no known kind: one unquoted CQL identifier, nothing else.
+    private static final Pattern SAFE_IDENTIFIER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
 
     private QueryMethodFactory() {
     }
@@ -206,14 +208,18 @@ final class QueryMethodFactory {
 
         // Build query string with validation for structural params
         if (!structuralParams.isEmpty()) {
-            // Add validation for structural parameters
-            for (String sp : structuralParams) {
+            // One guard per distinct name: a name used twice is one parameter, and a
+            // second guard would declare its local a second time.
+            for (String sp : new LinkedHashSet<>(structuralParams)) {
                 addStructuralParamValidation(mb, sp);
             }
 
+            // Interpolate the string that was checked, never the parameter itself: for
+            // anything but a String, String.format calls toString() again, and nothing
+            // makes that return what the guard saw.
             mb.addStatement("String " + QUERY_LOCAL_VARIABLE + " = String.format($S, $L)",
                     processedCql,
-                    String.join(", ", structuralParams));
+                    String.join(", ", structuralParams.stream().map(QueryMethodFactory::checkedLocal).toList()));
         } else {
             mb.addStatement("String " + QUERY_LOCAL_VARIABLE + " = $S", processedCql);
         }
@@ -261,14 +267,33 @@ final class QueryMethodFactory {
     // --------------------------------------------------
 
     /**
+     * The local variable holding a structural parameter's checked text. {@code $} cannot
+     * occur in a {@code :name} marker, so this cannot collide with a method parameter.
+     */
+    static String checkedLocal(String paramName) {
+        return paramName + "$cql";
+    }
+
+    /**
      * Emits the guard for a structural parameter.
      * <p>
      * Structural parameters are interpolated into the CQL rather than bound, so this
      * validation is the only thing between the caller's string and the statement. It runs
-     * before the value reaches {@link String#format}.
+     * before the value reaches {@link String#format}, and it checks the very string that
+     * is interpolated ({@link #checkedLocal}), so a value whose {@code toString()} changes
+     * between two calls cannot slip past it.
+     * <p>
+     * Every structural parameter gets a check. {@code order}/{@code orderby}/{@code sort}
+     * must be {@code column ASC|DESC}, {@code limit}/{@code offset} a non-negative integer.
+     * Any other name — reachable through {@code binding = Binding.STRUCTURAL} — must be a
+     * single unquoted identifier: enough for a column name or a keyword such as
+     * {@code ASC}, and nothing that could end the clause it stands in (no whitespace,
+     * quotes, {@code ;}, comments, parentheses or dots). Such a parameter used to be
+     * interpolated with no check at all.
      */
     private static void addStructuralParamValidation(MethodSpec.Builder mb, String paramName) {
         String paramLower = paramName.toLowerCase(Locale.ROOT);
+        String checked = checkedLocal(paramName);
 
         // A null would be interpolated as the literal text "null" and produce a CQL
         // syntax error from the server, far away from the actual mistake.
@@ -278,28 +303,24 @@ final class QueryMethodFactory {
                         + "CQL, not bound, so there is no null to bind.");
         mb.endControlFlow();
 
+        mb.addStatement("String $L = String.valueOf($L)", checked, paramName);
+
+        Pattern pattern;
+        String message;
         if (paramLower.equals("order") || paramLower.equals("orderby") || paramLower.equals("sort")) {
-            // Validate ORDER BY clause format: "column ASC" or "column DESC"
-            mb.beginControlFlow("if (!$L.matches($S))", paramName,
-                    patternForGeneratedMatches(SAFE_ORDER_PATTERN));
-            mb.addStatement(
-                    "throw new $T($S + $L)",
-                    IllegalArgumentException.class,
-                    "Invalid order parameter format (expected 'column ASC/DESC'): ",
-                    paramName);
-            mb.endControlFlow();
+            pattern = SAFE_ORDER_PATTERN;
+            message = "Invalid order parameter format (expected 'column ASC/DESC'): ";
         } else if (paramLower.equals("limit") || paramLower.equals("offset")) {
-            // Validate numeric values
-            mb.addStatement("String $LStr = String.valueOf($L)", paramName, paramName);
-            mb.beginControlFlow("if (!$LStr.matches($S))", paramName,
-                    patternForGeneratedMatches(SAFE_INTEGER_PATTERN));
-            mb.addStatement(
-                    "throw new $T($S + $LStr)",
-                    IllegalArgumentException.class,
-                    "Invalid numeric parameter: ",
-                    paramName);
-            mb.endControlFlow();
+            pattern = SAFE_INTEGER_PATTERN;
+            message = "Invalid numeric parameter: ";
+        } else {
+            pattern = SAFE_IDENTIFIER_PATTERN;
+            message = "Invalid structural parameter '" + paramName
+                    + "' (expected a single identifier: letters, digits and underscores, not starting with a digit): ";
         }
+        mb.beginControlFlow("if (!$L.matches($S))", checked, patternForGeneratedMatches(pattern));
+        mb.addStatement("throw new $T($S + $L)", IllegalArgumentException.class, message, checked);
+        mb.endControlFlow();
     }
 
     // --------------------------------------------------

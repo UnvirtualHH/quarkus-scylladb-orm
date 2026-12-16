@@ -96,6 +96,39 @@ class StructuralParameterTest {
     }
 
     @Test
+    @Order(5)
+    void aCustomStructuralParameterIsInterpolatedAndApplied() {
+        List<Event> ascending = eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, "ASC");
+        List<Event> descending = eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, "desc");
+
+        assertEquals(4, ascending.size());
+        assertEquals(ascending.get(0).getOccurredAt(), descending.get(3).getOccurredAt());
+    }
+
+    @DisplayName("injection through a custom structural parameter is rejected before reaching the server")
+    @ParameterizedTest(name = "[{index}] {0}")
+    @ValueSource(strings = {
+            "ASC LIMIT 1000000",
+            "ASC ALLOW FILTERING",
+            "ASC; DROP TABLE event",
+            "ASC --",
+            "ASC/**/",
+            "'ASC'",
+            "system.local",
+            "ASC\n",
+            ""
+    })
+    @Order(5)
+    void rejectsInjectionThroughACustomStructuralParameter(String direction) {
+        // Binding.STRUCTURAL on a name of no known kind used to be interpolated with no
+        // check at all - only null was caught.
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, direction));
+
+        assertTrue(error.getMessage().contains("direction"), error.getMessage());
+    }
+
+    @Test
     @Order(6)
     void rejectsANegativeLimit() {
         // Integer, so the only way through is a negative number - "^\\d+$" rejects it.
@@ -108,6 +141,10 @@ class StructuralParameterTest {
     @Test
     @Order(7)
     void rejectsNullStructuralParameters() {
+        IllegalArgumentException directionError = assertThrows(IllegalArgumentException.class,
+                () -> eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, null));
+        assertTrue(directionError.getMessage().contains("must not be null"), directionError.getMessage());
+
         // A null used to be interpolated as the literal text "null", producing a CQL
         // syntax error from the server instead of naming the actual mistake.
         IllegalArgumentException orderError = assertThrows(IllegalArgumentException.class,

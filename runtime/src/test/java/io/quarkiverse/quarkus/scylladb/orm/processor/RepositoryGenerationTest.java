@@ -257,11 +257,14 @@ class RepositoryGenerationTest {
             assertTrue(result.success(), result.errorText());
             String repo = result.source(PKG + ".SampleBaseRepository");
             assertTrue(repo.contains("twice(String name, Integer limit)"), repo);
-            // One declaration, but still one String.format argument per placeholder.
+            // One declaration and one guard, but still one String.format argument per
+            // placeholder. Two guards declared the checked local twice: the generated
+            // method did not compile.
             assertTrue(
                     repo.contains(
-                            "String.format(\"SELECT id, name FROM sample WHERE name = ? LIMIT %s /* %s */\", limit, limit)"),
+                            "String.format(\"SELECT id, name FROM sample WHERE name = ? LIMIT %s /* %s */\", limit$cql, limit$cql)"),
                     repo);
+            assertEquals(1, repo.split("String limit\\$cql = ", -1).length - 1, repo);
         }
 
         @Test
@@ -416,6 +419,65 @@ class RepositoryGenerationTest {
             String repo = result.source(PKG + ".SampleBaseRepository");
             assertTrue(repo.contains("WHERE sort = ?"), repo);
             assertFalse(repo.contains("String.format"), "a bound parameter must not be interpolated:\n" + repo);
+        }
+
+        @Test
+        void aStructuralParameterOfNoKnownKindIsCheckedAsAnIdentifier() {
+            // Binding.STRUCTURAL on any other name used to emit only a null check, and
+            // the caller's string went into the statement as it was.
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries(@Query(name = "directed",
+                            cql = "SELECT * FROM sample WHERE id = :id ORDER BY name :direction",
+                            returnType = ReturnType.LIST,
+                            paramTypes = @Query.Param(name = "direction", type = String.class,
+                                    binding = Query.Binding.STRUCTURAL)))
+                    """, "");
+
+            assertTrue(result.success(), result.errorText());
+            String repo = result.source(PKG + ".SampleBaseRepository");
+            assertTrue(repo.contains("String direction$cql = String.valueOf(direction);"), repo);
+            assertTrue(repo.contains("if (!direction$cql.matches(\"^[A-Za-z_][A-Za-z0-9_]*$\"))"), repo);
+            assertTrue(repo.contains("ORDER BY name %s\", direction$cql)"), repo);
+        }
+
+        @Test
+        void theCheckedStringIsInterpolatedRatherThanTheParameter() {
+            // For a non-String parameter String.format calls toString() again; nothing
+            // makes the second call return what the guard checked.
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries(@Query(name = "firstN",
+                            cql = "SELECT * FROM sample WHERE name = :name LIMIT :limit",
+                            returnType = ReturnType.LIST,
+                            paramTypes = @Query.Param(name = "limit", type = Object.class,
+                                    binding = Query.Binding.STRUCTURAL)))
+                    """, "");
+
+            assertTrue(result.success(), result.errorText());
+            String repo = result.source(PKG + ".SampleBaseRepository");
+            assertTrue(repo.contains("String limit$cql = String.valueOf(limit);"), repo);
+            assertTrue(repo.contains("LIMIT %s\", limit$cql)"), repo);
+            assertFalse(repo.contains("LIMIT %s\", limit)"), repo);
+        }
+
+        @Test
+        void limitIsStillInterpolatedAndCheckedByDefault() {
+            // On 1.1.x :limit stays structural by name; the guard checks the string it
+            // interpolates.
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries(@Query(name = "firstN",
+                            cql = "SELECT * FROM sample WHERE name = :name LIMIT :limit",
+                            returnType = ReturnType.LIST))
+                    """, "");
+
+            assertTrue(result.success(), result.errorText());
+            String repo = result.source(PKG + ".SampleBaseRepository");
+            assertTrue(repo.contains("firstN(String name, Integer limit)"), repo);
+            assertTrue(repo.contains(
+                    "String.format(\"SELECT id, name FROM sample WHERE name = ? LIMIT %s\", limit$cql)"), repo);
+            assertTrue(repo.contains("Invalid numeric parameter"), repo);
         }
 
         @Test

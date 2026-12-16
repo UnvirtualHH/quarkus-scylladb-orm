@@ -51,7 +51,13 @@ public @interface Query {
     enum Binding {
         /** Decide by name, as before. */
         AUTO,
-        /** Interpolate into the CQL text, after the format check for its kind. */
+        /**
+         * Interpolate into the CQL text, after a format check that runs on every call:
+         * {@code column ASC|DESC} for {@code order}/{@code orderby}/{@code sort}, a
+         * non-negative integer for {@code limit}, and a single unquoted identifier
+         * ({@code [A-Za-z_][A-Za-z0-9_]*}) for any other name. A value that fails it is
+         * rejected with an {@code IllegalArgumentException} before the driver sees it.
+         */
         STRUCTURAL,
         /** Bind as an ordinary value, whatever the parameter is called. */
         BOUND

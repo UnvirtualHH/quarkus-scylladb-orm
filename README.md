@@ -31,7 +31,7 @@ Add the dependency to your `pom.xml`:
 <dependency>
     <groupId>de.prgrm.quarkus-scylladb-orm</groupId>
     <artifactId>quarkus-scylladb-orm</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.2</version>
 </dependency>
 ```
 
@@ -545,6 +545,21 @@ tombstones in ScyllaDB), but it also means setting a field to `null` does **not*
 stored value — the column is left untouched. To actively clear a column, issue an explicit
 `UPDATE ... SET col = null` (or `DELETE col`) via `@Query`.
 
+### Upgrading to 1.1.2
+
+**Security fix.** Since 1.1.0, a `@Query` parameter declared with
+`binding = Binding.STRUCTURAL` whose name is not `order`, `orderby`, `sort`, `limit` or
+`offset` was interpolated into the CQL with only a null check. A caller-supplied value
+could append clauses (`ALLOW FILTERING`, `LIMIT …`) or, behind a `FROM :table`, read
+another table. Such a parameter must now be a single unquoted identifier
+(`[A-Za-z_][A-Za-z0-9_]*`); anything else is rejected with an `IllegalArgumentException`
+before the driver sees it. Every structural guard now checks `String.valueOf(value)` and
+interpolates exactly that string, and a structural name used twice in one query emits a
+single guard (it used to generate code that did not compile).
+
+If you use `Binding.STRUCTURAL` on a custom name, upgrade and check that the values you
+pass are plain identifiers. Nothing else changes: `:limit` is still interpolated on 1.1.x.
+
 ### Upgrading to 1.1.0
 
 Behaviour changes that need no action:
@@ -623,7 +638,15 @@ query it. `@Query.Param` now takes a `binding`:
 ```
 
 `Binding.AUTO` (the default) keeps the name heuristic, `BOUND` always binds as a value,
-`STRUCTURAL` always interpolates — after the same format check.
+`STRUCTURAL` always interpolates — after a format check on every call. `order`/`orderby`/
+`sort` must be `column ASC|DESC` and `limit`/`offset` a non-negative integer. **Any other
+name must be a single unquoted identifier** (`[A-Za-z_][A-Za-z0-9_]*`): enough for a column
+name or `ASC`/`DESC`, and nothing that could extend the statement — no whitespace, quotes,
+`;`, comments, parentheses or dots. Before 1.1.2, such a parameter was interpolated with
+only a null check, so a caller-supplied value could append clauses such as
+`ALLOW FILTERING`, or read another table through a `FROM :table`. Even with the check, an
+identifier still picks *which* column or table is used: never pass an unvalidated user
+value to one that names a table or a column list.
 
 ### Module layout
 
