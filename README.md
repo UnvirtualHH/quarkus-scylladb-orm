@@ -32,7 +32,7 @@ Add the dependency to your `pom.xml`:
 <dependency>
     <groupId>de.prgrm.quarkus-scylladb-orm</groupId>
     <artifactId>quarkus-scylladb-orm</artifactId>
-    <version>2.0.0</version>
+    <version>2.1.0</version>
 </dependency>
 ```
 
@@ -47,7 +47,7 @@ your `@Table` entities:
             <path>
                 <groupId>de.prgrm.quarkus-scylladb-orm</groupId>
                 <artifactId>quarkus-scylladb-orm-processor</artifactId>
-                <version>2.0.0</version>
+                <version>2.1.0</version>
             </path>
         </annotationProcessorPaths>
     </configuration>
@@ -571,6 +571,44 @@ enforce that in the data model (tenant id in the partition key) and in your appl
 tombstones in ScyllaDB), but it also means setting a field to `null` does **not** clear the
 stored value — the column is left untouched. To actively clear a column, issue an explicit
 `UPDATE ... SET col = null` (or `DELETE col`) via `@Query`.
+
+### Upgrading to 2.1.0
+
+No source changes are needed unless you use `Binding.STRUCTURAL` on a parameter of your
+own name; read the security note below in that case.
+
+**Security fix — `Binding.STRUCTURAL` on a custom name.** Since 1.1.0 a `@Query`
+parameter marked `binding = Binding.STRUCTURAL` whose name is not `order`/`orderby`/`sort`/
+`limit`/`offset` was interpolated into the CQL with only a null check. A caller-supplied
+value could append clauses (`ASC ALLOW FILTERING`, `ASC LIMIT 1000000`) or, behind a
+`FROM :table`, read another table the database role can see. Such a parameter must now be a
+single unquoted identifier (`[A-Za-z_][A-Za-z0-9_]*`); anything else throws an
+`IllegalArgumentException` before the driver is called. Every structural guard now also
+interpolates exactly the string it checked, so a non-`String` value whose `toString()`
+changes between calls cannot slip past it. If you relied on passing more than one word
+through such a parameter, split it into several parameters or use a known kind such as
+`:order` (`column ASC|DESC`). 1.1.x on Quarkus 3 is affected too.
+
+Behaviour changes:
+
+- **`:limit` is bound, not interpolated.** The generated CQL contains `LIMIT ?`, so all
+  limit values share one prepared statement — about 4.4× faster with varying limits (see
+  `benchmarks/README.md`). The parameter is still an `Integer`; `null` and values below 1
+  are rejected with an `IllegalArgumentException` before the driver is called. `0`, which
+  used to pass the client-side check and fail on the server, is now rejected up front.
+  A `:limit` declared with a type other than `Integer`/`int` is a build error; add
+  `binding = Binding.STRUCTURAL` to keep the old interpolation.
+- **Repositories keep their prepared statements** instead of re-preparing them after
+  every young GC (the driver's cache holds them only weakly). Built-in statements and
+  generated `@Query` methods with fixed text are prepared once per repository; ad-hoc CQL
+  passed to `query(String, …)`/`execute(String, …)` goes through a bounded cache of 256
+  statements per repository. See *Prepared-statement cache*. Expect fewer PREPARE round
+  trips and a slightly better tail latency; mean throughput is unchanged.
+- A structural parameter used twice in one `@Query` (`ORDER BY :order /* :order */`) now
+  generates a method that compiles.
+
+New API: `Repository`/`ReactiveRepository` have a protected `retainStatements(String...)`,
+for a hand-written subclass to keep its own constant statements.
 
 ### Upgrading to 2.0.0
 
