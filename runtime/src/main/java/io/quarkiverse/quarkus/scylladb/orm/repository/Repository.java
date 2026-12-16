@@ -32,6 +32,9 @@ public abstract class Repository<T, ID> {
     /** Constant per-entity CQL, derived once from the mapper. */
     private final EntityStatements statements;
 
+    /** The prepared statements this repository holds on to; see {@link PreparedStatements}. */
+    private final PreparedStatements prepared;
+
     /**
      * Required so CDI can subclass this for its client proxy. Leaves every field null,
      * so an instance built through it is unusable — protected to keep it out of reach of
@@ -43,6 +46,7 @@ public abstract class Repository<T, ID> {
         this.mapper = null;
         this.registry = null;
         this.statements = null;
+        this.prepared = null;
     }
 
     public Repository(CqlSession session, String tableName, EntityMapper<T> mapper, RepositoryRegistry registry) {
@@ -51,6 +55,23 @@ public abstract class Repository<T, ID> {
         this.mapper = mapper;
         this.registry = registry;
         this.statements = mapper != null ? EntityStatements.of(tableName, mapper) : null;
+        this.prepared = new PreparedStatements(session);
+        if (statements != null) {
+            prepared.retain(statements.all());
+        }
+    }
+
+    /**
+     * Declares CQL that this repository runs for its whole lifetime, so its prepared
+     * statements are kept instead of being re-prepared after a GC. Generated repositories
+     * call this from their constructor for every {@code @Query} whose text is fixed; a
+     * hand-written subclass can do the same for its own constant statements.
+     * <p>
+     * Only pass constant text. Anything else goes through the bounded ad-hoc cache on
+     * its own.
+     */
+    protected void retainStatements(String... cql) {
+        prepared.retain(cql);
     }
 
     protected abstract Class<T> getEntityType();
@@ -120,8 +141,7 @@ public abstract class Repository<T, ID> {
         if (pkNames.length != 1) {
             throw new IllegalStateException("findById requires exactly one partition key column.");
         }
-        String cql = String.format("SELECT %s FROM %s WHERE %s = ?", statements.columnList, tableName, pkNames[0]);
-        ResultSet rs = doExecuteQuery(cql, id);
+        ResultSet rs = doExecuteQuery(statements.findByIdCql, id);
         Row row = rs.one();
         return row != null ? mapRow(row) : null;
     }
@@ -132,15 +152,14 @@ public abstract class Repository<T, ID> {
     public T findByKeys(Object... keys) {
         String[] pkNames = mapper.getPartitionKeyNames();
         String[] ckNames = mapper.getClusteringKeyNames();
-        String where = statements.requireWhereFullKey(tableName);
+        statements.requireWhereFullKey(tableName);
 
         int expected = pkNames.length + ckNames.length;
         if (keys.length != expected) {
             throw new IllegalArgumentException("Expected " + expected + " key parts, got " + keys.length);
         }
 
-        String cql = String.format("SELECT %s FROM %s WHERE %s", statements.columnList, tableName, where);
-        ResultSet rs = doExecuteQuery(cql, keys);
+        ResultSet rs = doExecuteQuery(statements.findByKeysCql, keys);
         Row row = rs.one();
         return row != null ? mapRow(row) : null;
     }
@@ -154,8 +173,7 @@ public abstract class Repository<T, ID> {
      * @see #findAll(Pageable, Sortable) for why its {@code Sortable} must be {@code null}
      */
     public List<T> findAll() {
-        String cql = "SELECT " + statements.columnList + " FROM " + tableName;
-        ResultSet rs = doExecuteQuery(cql);
+        ResultSet rs = doExecuteQuery(statements.findAllCql);
         return StreamSupport.stream(rs.spliterator(), false)
                 .map(this::mapRow)
                 .toList();
@@ -174,9 +192,7 @@ public abstract class Repository<T, ID> {
      */
     public List<T> findAll(Pageable pageable, Sortable sortable) {
         EntityStatements.rejectSortOnUnrestrictedScan(sortable, "findAll(Pageable, Sortable)");
-        String cql = String.format("SELECT %s FROM %s LIMIT ?", statements.columnList, tableName);
-
-        ResultSet rs = doExecutePagedQuery(cql, pageable, pageable.size());
+        ResultSet rs = doExecutePagedQuery(statements.findAllLimitedCql, pageable, pageable.size());
         return StreamSupport.stream(rs.spliterator(), false)
                 .map(this::mapRow)
                 .toList();
@@ -192,9 +208,7 @@ public abstract class Repository<T, ID> {
      */
     public Paged<T> findAllPaged(Pageable pageable, Sortable sortable) {
         EntityStatements.rejectSortOnUnrestrictedScan(sortable, "findAllPaged(Pageable, Sortable)");
-        String cql = String.format("SELECT %s FROM %s", statements.columnList, tableName);
-
-        ResultSet rs = doExecutePagedQuery(cql, pageable);
+        ResultSet rs = doExecutePagedQuery(statements.findAllCql, pageable);
         return toPage(rs);
     }
 
@@ -204,8 +218,7 @@ public abstract class Repository<T, ID> {
      * paths in production. Consider maintaining a counter table instead.
      */
     public long count() {
-        String cql = "SELECT COUNT(*) as count FROM " + tableName;
-        ResultSet rs = doExecuteQuery(cql);
+        ResultSet rs = doExecuteQuery(statements.countCql);
         Row row = rs.one();
         return row != null ? row.getLong("count") : 0L;
     }
@@ -220,9 +233,7 @@ public abstract class Repository<T, ID> {
         if (pkNames.length != 1) {
             throw new IllegalStateException("existsById requires exactly one partition key column.");
         }
-        String cql = String.format("SELECT %s FROM %s WHERE %s = ? LIMIT 1",
-                pkNames[0], tableName, pkNames[0]);
-        ResultSet rs = doExecuteQuery(cql, id);
+        ResultSet rs = doExecuteQuery(statements.existsByIdCql, id);
         return rs.one() != null;
     }
 
@@ -231,10 +242,9 @@ public abstract class Repository<T, ID> {
      * Uses LIMIT 1 instead of COUNT for optimal ScyllaDB performance.
      */
     public boolean exists(T entity) {
-        String where = statements.requireWhereFullKey(tableName);
-        String cql = String.format("SELECT %s FROM %s WHERE %s LIMIT 1",
-                statements.requireFirstPartitionKey(tableName), tableName, where);
-        ResultSet rs = doExecuteQuery(cql, buildKeyParams(mapper, entity));
+        statements.requireWhereFullKey(tableName);
+        statements.requireFirstPartitionKey(tableName);
+        ResultSet rs = doExecuteQuery(statements.existsCql, buildKeyParams(mapper, entity));
         return rs.one() != null;
     }
 
@@ -278,28 +288,25 @@ public abstract class Repository<T, ID> {
         if (pkNames.length != 1) {
             throw new IllegalStateException("deleteById requires exactly one partition key column.");
         }
-        String cql = String.format("DELETE FROM %s WHERE %s = ?", tableName, pkNames[0]);
-        doExecuteWrite(cql, id);
+        doExecuteWrite(statements.deleteByIdCql, id);
     }
 
     public void delete(T entity) {
-        String where = statements.requireWhereFullKey(tableName);
-        String cql = String.format("DELETE FROM %s WHERE %s", tableName, where);
-        doExecuteWrite(cql, buildKeyParams(mapper, entity));
+        statements.requireWhereFullKey(tableName);
+        doExecuteWrite(statements.deleteCql, buildKeyParams(mapper, entity));
     }
 
     public void deleteByKeys(Object... keys) {
         String[] pkNames = mapper.getPartitionKeyNames();
         String[] ckNames = mapper.getClusteringKeyNames();
-        String where = statements.requireWhereFullKey(tableName);
+        statements.requireWhereFullKey(tableName);
 
         int expected = pkNames.length + ckNames.length;
         if (keys.length != expected) {
             throw new IllegalArgumentException("Expected " + expected + " key parts, got " + keys.length);
         }
 
-        String cql = String.format("DELETE FROM %s WHERE %s", tableName, where);
-        doExecuteWrite(cql, keys);
+        doExecuteWrite(statements.deleteCql, keys);
     }
 
     // ----------------------------------------------------------
@@ -402,7 +409,7 @@ public abstract class Repository<T, ID> {
     private ResultSet doExecuteQuery(String cql, Object... params) {
         assertBlockingAllowed(cql);
         try {
-            PreparedStatement ps = session.prepare(cql);
+            PreparedStatement ps = prepared.prepare(cql);
             // Reads are idempotent: safe to retry and to use speculative execution.
             BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(true);
             return session.execute(bound);
@@ -414,7 +421,7 @@ public abstract class Repository<T, ID> {
     private ResultSet doExecutePagedQuery(String cql, Pageable pageable, Object... params) {
         assertBlockingAllowed(cql);
         try {
-            PreparedStatement ps = session.prepare(cql);
+            PreparedStatement ps = prepared.prepare(cql);
             BoundStatement bound = StatementBinder.bind(session, ps, params)
                     .setIdempotent(true)
                     .setPageSize(pageable.size());
@@ -436,7 +443,7 @@ public abstract class Repository<T, ID> {
             Object... keyParams) {
         assertBlockingAllowed(cql);
         try {
-            PreparedStatement ps = session.prepare(cql);
+            PreparedStatement ps = prepared.prepare(cql);
             // Writes are intentionally NOT marked idempotent (see doExecuteWrite).
             return session.execute(StatementBinder.bindColumns(session, ps, columns, values, keyParams));
         } catch (Exception e) {
@@ -447,7 +454,7 @@ public abstract class Repository<T, ID> {
     private ResultSet doExecuteWrite(String cql, Object... params) {
         assertBlockingAllowed(cql);
         try {
-            PreparedStatement ps = session.prepare(cql);
+            PreparedStatement ps = prepared.prepare(cql);
             // Writes are intentionally NOT marked idempotent: LWT / counter updates must
             // not be blindly retried by the driver.
             BoundStatement bound = StatementBinder.bind(session, ps, params);

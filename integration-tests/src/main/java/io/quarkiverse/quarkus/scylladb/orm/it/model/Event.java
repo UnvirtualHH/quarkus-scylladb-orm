@@ -25,13 +25,16 @@ import io.quarkiverse.quarkus.scylladb.orm.mapping.Table;
 @Table("event")
 @GenerateRepository(GenerateRepository.RepositoryType.BOTH)
 @Queries({
-        // Structural parameters are interpolated into the CQL rather than bound, so the
-        // generated guard is the only thing protecting the statement. Nothing exercised
-        // that path before.
+        // :order is interpolated into the CQL rather than bound, so the generated guard is
+        // the only thing protecting the statement. :limit is bound to LIMIT ? and
+        // range-checked on the client.
         @Query(name = "findInPartitionOrdered", cql = "SELECT * FROM event WHERE tenant = :tenant "
                 + "AND device_id = :deviceId ORDER BY :order", returnType = ReturnType.LIST),
         @Query(name = "findInPartitionLimited", cql = "SELECT * FROM event WHERE tenant = :tenant "
-                + "AND device_id = :deviceId LIMIT :limit", returnType = ReturnType.LIST)
+                + "AND device_id = :deviceId LIMIT :limit", returnType = ReturnType.LIST),
+        // A structural parameter of no known kind: checked as a single identifier.
+        @Query(name = "findInPartitionDirected", cql = "SELECT * FROM event WHERE tenant = :tenant "
+                + "AND device_id = :deviceId ORDER BY occurred_at :direction", returnType = ReturnType.LIST, paramTypes = @Query.Param(name = "direction", type = String.class, binding = Query.Binding.STRUCTURAL))
 })
 public class Event {
 

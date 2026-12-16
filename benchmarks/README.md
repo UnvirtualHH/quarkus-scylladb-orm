@@ -111,3 +111,43 @@ Reading them:
   (`WriteThroughputTest`: ~39,000 rows/s concurrent, i.e. ~26 µs wall clock per row), the
   57 ns of `toProperties` is about 0.2%. The rest is the driver, the network and
   ScyllaDB. Optimising these numbers further would not move an application.
+
+## Prepared statements against a real ScyllaDB
+
+Not a JMH benchmark — a one-off `@QuarkusTest` against single-node ScyllaDB
+(Testcontainers, Docker on a Windows dev machine, JDK 25), run while investigating how
+repositories reach a prepared statement. As above, only the ratios transfer to other hosts.
+
+**The driver's cache does not survive a GC.** java-driver-core 4.19.4.0 keeps prepared
+statements with `weakValues()`, so once a call returns nothing references them:
+
+| `session.prepare(insertCql)` | Time | Same instance? |
+|---|---|---|
+| First call (cold) | 256 ms | – |
+| Repeated, no GC in between | 110 µs | yes |
+| After `System.gc()` | 9.7 ms | no, re-prepared |
+
+**Sequential writes**, 10,000 rows per run, with ~300 MB/s background allocation to
+simulate a service doing HTTP/JSON work:
+
+| Variant | Young GCs | Re-prepares | Avg re-prepare | p99.9 |
+|---|---|---|---|---|
+| `session.prepare` per call (before) | 13 / 17 / 19 | 13 / 17 / 19 | 2.7–4.4 ms | 6.5–14.0 ms |
+| `PreparedStatement` held by the repository (now) | 15 / 14 / 19 | 0 | – | 5.4–6.2 ms |
+
+Exactly one re-prepare per young GC per statement; a service pays that for every statement
+it uses. Mean latency and throughput were within run-to-run noise, both sequentially
+(±20 %) and with 64 requests in flight (~33–38k rows/s for either). Expect about 1 % of
+write time on a single node, more on a multi-node cluster (the PREPARE goes to every node
+and waits for the slowest), mostly visible in the tail.
+
+**`LIMIT :limit`**, 200 distinct values through the generated `findInPartitionLimited`:
+
+| Variant | Total | Mean | p99 |
+|---|---|---|---|
+| Interpolated into the CQL (before) | 1,358 ms | 6.8 ms | 32.8 ms |
+| Bound as `LIMIT ?` (now) | 306 ms | 1.5 ms | 5.9 ms |
+
+About 4.4× faster. A second interpolated pass after a GC took 1,000 ms again: the
+variants had already been evicted, so with varying limits practically every call paid a
+PREPARE — and each variant took an entry in the server-side prepared-statement cache too.

@@ -46,6 +46,33 @@ final class EntityStatements {
     /** {@code pk = ? AND ... AND ck = ?} over the full primary key. */
     final String whereFullKey;
 
+    /** {@code SELECT <columns> FROM t WHERE <pk> = ?}, or {@code null} unless there is exactly one partition key. */
+    final String findByIdCql;
+
+    /** {@code SELECT <columns> FROM t WHERE <full key>}, or {@code null} without a key. */
+    final String findByKeysCql;
+
+    /** {@code SELECT <columns> FROM t}: the unbounded scan, also the paged one. */
+    final String findAllCql;
+
+    /** {@code SELECT <columns> FROM t LIMIT ?}. */
+    final String findAllLimitedCql;
+
+    /** {@code SELECT COUNT(*) as count FROM t}. */
+    final String countCql;
+
+    /** {@code SELECT <pk> FROM t WHERE <pk> = ? LIMIT 1}, or {@code null} unless there is exactly one partition key. */
+    final String existsByIdCql;
+
+    /** {@code SELECT <first pk> FROM t WHERE <full key> LIMIT 1}, or {@code null} without a partition key. */
+    final String existsCql;
+
+    /** {@code DELETE FROM t WHERE <pk> = ?}, or {@code null} unless there is exactly one partition key. */
+    final String deleteByIdCql;
+
+    /** {@code DELETE FROM t WHERE <full key>}, or {@code null} without a key. */
+    final String deleteCql;
+
     /** The partition key columns, in ordinal order. */
     private final String[] partitionKeys;
 
@@ -81,6 +108,32 @@ final class EntityStatements {
                         tableName,
                         nonKey.stream().map(c -> c + " = ?").collect(Collectors.joining(", ")),
                         whereFullKey);
+
+        // Built once here rather than with String.format on every call. The guards that
+        // name a missing key (requireWhereFullKey, requireFirstPartitionKey, the
+        // single-partition-key checks) stay in the repositories and run before use.
+        String singlePk = pkNames.length == 1 ? pkNames[0] : null;
+        this.findAllCql = "SELECT " + columnList + " FROM " + tableName;
+        this.findAllLimitedCql = findAllCql + " LIMIT ?";
+        this.countCql = "SELECT COUNT(*) as count FROM " + tableName;
+        this.findByIdCql = singlePk == null ? null : findAllCql + " WHERE " + singlePk + " = ?";
+        this.existsByIdCql = singlePk == null
+                ? null
+                : "SELECT " + singlePk + " FROM " + tableName + " WHERE " + singlePk + " = ? LIMIT 1";
+        this.deleteByIdCql = singlePk == null ? null : "DELETE FROM " + tableName + " WHERE " + singlePk + " = ?";
+        this.findByKeysCql = whereFullKey == null ? null : findAllCql + " WHERE " + whereFullKey;
+        this.existsCql = whereFullKey == null || pkNames.length == 0
+                ? null
+                : "SELECT " + pkNames[0] + " FROM " + tableName + " WHERE " + whereFullKey + " LIMIT 1";
+        this.deleteCql = whereFullKey == null ? null : "DELETE FROM " + tableName + " WHERE " + whereFullKey;
+    }
+
+    /** Every statement above that this entity has: all of them have fixed text. */
+    String[] all() {
+        return Stream.of(insertCql, updateCql, findByIdCql, findByKeysCql, findAllCql, findAllLimitedCql,
+                countCql, existsByIdCql, existsCql, deleteByIdCql, deleteCql)
+                .filter(java.util.Objects::nonNull)
+                .toArray(String[]::new);
     }
 
     static EntityStatements of(String tableName, EntityMapper<?> mapper) {

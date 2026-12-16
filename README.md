@@ -697,10 +697,10 @@ Source-incompatible changes:
 
 #### Overriding how a `@Query` parameter is bound
 
-Parameters named `limit`, `order`, `orderby` or `sort` are interpolated into the CQL
-rather than bound, because CQL has no bind marker for a column name in `ORDER BY`. That
-heuristic used to be absolute, so an entity with a column actually called `sort` could not
-query it. `@Query.Param` now takes a `binding`:
+Parameters named `order`, `orderby` or `sort` are interpolated into the CQL rather than
+bound, because CQL has no bind marker for a column name in `ORDER BY`. That heuristic used
+to be absolute, so an entity with a column actually called `sort` could not query it.
+`@Query.Param` now takes a `binding`:
 
 ```java
 @Query(name = "bySort",
@@ -711,7 +711,24 @@ query it. `@Query.Param` now takes a `binding`:
 ```
 
 `Binding.AUTO` (the default) keeps the name heuristic, `BOUND` always binds as a value,
-`STRUCTURAL` always interpolates — after the same format check.
+`STRUCTURAL` always interpolates — after a format check on every call. `order`/`orderby`/
+`sort` must be `column ASC|DESC` and `limit` a non-negative integer. **Any other name must
+be a single unquoted identifier** (`[A-Za-z_][A-Za-z0-9_]*`): enough for a column name or
+`ASC`/`DESC`, and nothing that could extend the statement — no whitespace, quotes, `;`,
+comments, parentheses or dots. Before, such a parameter was interpolated with only a null
+check, so a caller-supplied value could append clauses such as `ALLOW FILTERING`, or read
+another table through a `FROM :table`. Even with the check, an identifier still picks
+*which* column or table is used: never pass an unvalidated user value to one that names a
+table or a column list.
+
+`:limit` is **bound** to `LIMIT ?`, not interpolated. Interpolated, every distinct value
+was a statement of its own to prepare, and with varying limits practically every call paid
+a PREPARE round trip (see `benchmarks/README.md`). The generated method takes an `Integer`
+(or `int`, if declared) and rejects `null` and values below 1 with an
+`IllegalArgumentException` before the driver sees them. A `:limit` declared with any other
+type is a build error, since CQL's `LIMIT` takes an `int`. `binding = Binding.STRUCTURAL`
+on `limit` keeps the old interpolation and its numeric check; `binding = Binding.BOUND`
+treats it as an ordinary column value.
 
 ### Module layout
 
@@ -815,12 +832,26 @@ speculative execution. Writes are **not** marked idempotent (lightweight transac
 counter updates must not be blindly retried) — your application is responsible for deciding
 whether and how to retry a failed write, and for making the operation safe to repeat.
 
-### Prepared-statement cache and partial inserts
-Because `save()`/`update()` build the CQL from the **non-null** columns of each entity,
-entities written with widely varying sets of populated fields produce many distinct CQL
-strings, each prepared and cached separately (client- and server-side). For entities with
-many optional fields written at high volume, prefer populating a stable set of columns, or
-use an explicit `@Query` with a fixed column list, to keep the prepared-statement cache small.
+### Prepared-statement cache
+Each repository holds the prepared statements it uses rather than calling
+`session.prepare(cql)` per execution. The driver's own cache keeps its entries only
+weakly, so every young GC evicted them and the next call paid a full PREPARE round trip,
+to every node with the default `prepare-on-all-nodes`.
+
+- The built-in statements (`save`, `findById`, `delete`, …) and every generated `@Query`
+  whose text is fixed are prepared once and kept for the life of the repository.
+  `save()`/`update()` bind a fixed column set and leave null fields unset, so an entity has
+  one `INSERT` and one `UPDATE`, whatever is populated.
+- CQL passed to `query(String, …)`, `execute(String, …)` and friends, and `@Query`
+  methods with an interpolated `:order`/`:sort`, go through a cache of at most 256
+  statements per repository, which is emptied when it fills up. A caller that builds a
+  new string per call therefore cannot grow memory without bound — but it pays a PREPARE
+  per call, so bind values instead of concatenating them.
+- A hand-written subclass can keep its own constant statements the same way by calling
+  `retainStatements(...)` from its constructor.
+
+Nothing needs invalidating: when a node no longer knows a statement it answers
+`UNPREPARED` and the driver re-prepares it transparently.
 
 ### Shard-aware driver
 This extension uses the ScyllaDB shard-aware fork of the Java driver
@@ -899,7 +930,9 @@ Control which repositories are generated:
 
 ### Use Prepared Statements
 
-The ORM automatically caches prepared statements. All repository methods use prepared statements for optimal performance.
+The ORM prepares every statement and keeps the prepared statements of its repositories (see
+*Prepared-statement cache* above). Bind values with `?` or `:name` rather than
+concatenating them into the CQL: each distinct string is a statement of its own.
 
 ### Pagination for Large Datasets
 

@@ -20,10 +20,13 @@ import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 
 /**
- * Structural {@code @Query} parameters ({@code :limit}, {@code :order}, {@code :sort})
- * are interpolated into the CQL rather than bound, so the generated guard is the only
- * thing standing between a caller-supplied string and the statement. The whole feature —
- * guard included — had no test at all.
+ * Structural {@code @Query} parameters ({@code :order}, {@code :sort}) are interpolated
+ * into the CQL rather than bound, so the generated guard is the only thing standing
+ * between a caller-supplied string and the statement. The whole feature — guard
+ * included — had no test at all.
+ * <p>
+ * {@code :limit} used to be one of them. It is bound to {@code LIMIT ?} now, so that
+ * varying limits share one prepared statement, but keeps a client-side range check.
  */
 @QuarkusTest
 @QuarkusTestResource(ScyllaDbTestResource.class)
@@ -52,7 +55,7 @@ class StructuralParameterTest {
 
     @Test
     @Order(2)
-    void limitIsInterpolatedAndApplied() {
+    void limitIsBoundAndApplied() {
         assertEquals(2, eventRepository.findInPartitionLimited(TENANT, DEVICE_ID, 2).size());
         assertEquals(4, eventRepository.findInPartitionLimited(TENANT, DEVICE_ID, 10).size());
     }
@@ -96,20 +99,58 @@ class StructuralParameterTest {
     }
 
     @Test
-    @Order(6)
-    void rejectsANegativeLimit() {
-        // Integer, so the only way through is a negative number - "^\\d+$" rejects it.
-        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
-                () -> eventRepository.findInPartitionLimited(TENANT, DEVICE_ID, -1));
+    @Order(5)
+    void aCustomStructuralParameterIsInterpolatedAndApplied() {
+        List<Event> ascending = eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, "ASC");
+        List<Event> descending = eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, "desc");
 
-        assertTrue(error.getMessage().contains("-1"), error.getMessage());
+        assertEquals(4, ascending.size());
+        assertEquals(ascending.get(0).getOccurredAt(), descending.get(3).getOccurredAt());
+    }
+
+    @DisplayName("injection through a custom structural parameter is rejected before reaching the server")
+    @ParameterizedTest(name = "[{index}] {0}")
+    @ValueSource(strings = {
+            "ASC LIMIT 1000000",
+            "ASC ALLOW FILTERING",
+            "ASC; DROP TABLE event",
+            "ASC --",
+            "ASC/**/",
+            "'ASC'",
+            "system.local",
+            "ASC\n",
+            ""
+    })
+    @Order(5)
+    void rejectsInjectionThroughACustomStructuralParameter(String direction) {
+        // Binding.STRUCTURAL on a name of no known kind used to be interpolated with no
+        // check at all - only null was caught.
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> eventRepository.findInPartitionDirected(TENANT, DEVICE_ID, direction));
+
+        assertTrue(error.getMessage().contains("direction"), error.getMessage());
+    }
+
+    @Test
+    @Order(6)
+    void rejectsALimitBelowOne() {
+        // Bound now, so the server would see these - and answer with a message that
+        // names neither the method nor the argument. Rejected before the driver.
+        IllegalArgumentException negative = assertThrows(IllegalArgumentException.class,
+                () -> eventRepository.findInPartitionLimited(TENANT, DEVICE_ID, -1));
+        IllegalArgumentException zero = assertThrows(IllegalArgumentException.class,
+                () -> eventRepository.findInPartitionLimited(TENANT, DEVICE_ID, 0));
+
+        assertTrue(negative.getMessage().contains("-1"), negative.getMessage());
+        assertTrue(zero.getMessage().contains("at least 1"), zero.getMessage());
     }
 
     @Test
     @Order(7)
     void rejectsNullStructuralParameters() {
         // A null used to be interpolated as the literal text "null", producing a CQL
-        // syntax error from the server instead of naming the actual mistake.
+        // syntax error from the server instead of naming the actual mistake. A bound
+        // :limit must not be null either: an unset LIMIT is not "no limit".
         IllegalArgumentException orderError = assertThrows(IllegalArgumentException.class,
                 () -> eventRepository.findInPartitionOrdered(TENANT, DEVICE_ID, null));
         IllegalArgumentException limitError = assertThrows(IllegalArgumentException.class,

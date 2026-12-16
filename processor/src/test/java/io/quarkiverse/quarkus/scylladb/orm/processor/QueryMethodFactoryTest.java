@@ -235,10 +235,17 @@ class QueryMethodFactoryTest {
 
         @Test
         void areRecognisedCaseInsensitively() {
-            assertTrue(QueryMethodFactory.isStructuralParam("limit"));
             assertTrue(QueryMethodFactory.isStructuralParam("ORDER"));
             assertTrue(QueryMethodFactory.isStructuralParam("Sort"));
             assertFalse(QueryMethodFactory.isStructuralParam("tenant"));
+        }
+
+        @Test
+        void limitIsNoLongerStructuralByName() {
+            // CQL accepts a bind marker for LIMIT. Interpolating it made every distinct
+            // value its own prepared statement.
+            assertFalse(QueryMethodFactory.isStructuralParam("limit"));
+            assertFalse(QueryMethodFactory.isStructuralParam("LIMIT"));
         }
 
         @Test
@@ -312,9 +319,29 @@ class QueryMethodFactoryTest {
         void theNameHeuristicStillDecidesByDefault() {
             Query q = queryWith();
 
-            assertTrue(QueryMethodFactory.isStructural("limit", q));
+            assertFalse(QueryMethodFactory.isStructural("limit", q));
+            assertTrue(QueryMethodFactory.isBoundLimit("limit", q));
             assertTrue(QueryMethodFactory.isStructural("sort", q));
             assertFalse(QueryMethodFactory.isStructural("tenant", q));
+            assertFalse(QueryMethodFactory.isBoundLimit("tenant", q));
+        }
+
+        @Test
+        void anExplicitStructuralBindingKeepsLimitInterpolated() {
+            Query q = queryWith(param("limit", Query.Binding.STRUCTURAL));
+
+            assertTrue(QueryMethodFactory.isStructural("limit", q));
+            assertFalse(QueryMethodFactory.isBoundLimit("limit", q));
+        }
+
+        @Test
+        void anExplicitBoundBindingMakesLimitAnOrdinaryValue() {
+            // A column that happens to be called "limit": bound, but neither forced to
+            // Integer nor range-checked.
+            Query q = queryWith(param("limit", Query.Binding.BOUND));
+
+            assertFalse(QueryMethodFactory.isStructural("limit", q));
+            assertFalse(QueryMethodFactory.isBoundLimit("limit", q));
         }
 
         @Test
@@ -345,7 +372,8 @@ class QueryMethodFactoryTest {
         void anUnrelatedParamDeclarationDoesNotChangeOthers() {
             Query q = queryWith(param("tenant", Query.Binding.BOUND));
 
-            assertTrue(QueryMethodFactory.isStructural("limit", q));
+            assertTrue(QueryMethodFactory.isStructural("sort", q));
+            assertTrue(QueryMethodFactory.isBoundLimit("limit", q));
         }
     }
 }

@@ -25,7 +25,8 @@ import io.quarkiverse.quarkus.scylladb.orm.processor.util.MapperUtil;
 /**
  * Factory for generating query methods from @Queries annotations.
  * Automatically adds .name() for @Enumerated parameters.
- * Supports structural parameters (e.g. :limit, :order, :sort) via String interpolation.
+ * Supports structural parameters (e.g. :order, :sort) via String interpolation; {@code :limit}
+ * is bound like any other value, after a client-side range check.
  */
 final class QueryMethodFactory {
 
@@ -50,8 +51,14 @@ final class QueryMethodFactory {
     /** Name of the local variable the generated method body holds the CQL in. */
     static final String QUERY_LOCAL_VARIABLE = "query";
 
-    // Structural parameters that should be interpolated, not bound
-    private static final Set<String> STRUCTURAL_PARAMS = Set.of("limit", "order", "orderby", "sort", "offset");
+    // Structural parameters that should be interpolated, not bound. Only names that stand
+    // where CQL has no bind marker: ORDER BY takes a column name. "limit" is not here -
+    // LIMIT accepts '?', and interpolating it made every distinct value its own prepared
+    // statement. "offset" is only here so rejectOffset can name the problem.
+    private static final Set<String> STRUCTURAL_PARAMS = Set.of("order", "orderby", "sort", "offset");
+
+    /** The parameter name that is bound to {@code LIMIT ?} and range-checked by default. */
+    private static final String LIMIT_PARAM = "limit";
 
     // Mutiny class names as constants
     private static final ClassName MUTINY_UNI = ClassName.get("io.smallrye.mutiny", "Uni");
@@ -72,11 +79,24 @@ final class QueryMethodFactory {
     private static final Pattern SAFE_ORDER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*\\s+(ASC|DESC)$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SAFE_INTEGER_PATTERN = Pattern.compile("^\\d+$");
+    // For a structural parameter of no known kind: one unquoted CQL identifier, nothing else.
+    private static final Pattern SAFE_IDENTIFIER_PATTERN = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
 
     private QueryMethodFactory() {
     }
 
     static List<MethodSpec> buildQueryMethods(TypeElement entityType, boolean reactive, ProcessingEnvironment env) {
+        return buildQueryMethods(entityType, reactive, env, new ArrayList<>());
+    }
+
+    /**
+     * Builds the query methods and collects, into {@code constantCql}, the statement text
+     * of every method whose CQL does not depend on its arguments. The generated
+     * repository hands that list to {@code retainStatements(...)}, so those prepared
+     * statements are held for the life of the repository.
+     */
+    static List<MethodSpec> buildQueryMethods(TypeElement entityType, boolean reactive, ProcessingEnvironment env,
+            List<String> constantCql) {
         Objects.requireNonNull(entityType, "Entity type must not be null");
         Objects.requireNonNull(env, "ProcessingEnvironment must not be null");
 
@@ -107,7 +127,7 @@ final class QueryMethodFactory {
             }
 
             try {
-                methods.add(buildMethodForQuery(entityType, q, reactive, env));
+                methods.add(buildMethodForQuery(entityType, q, reactive, env, constantCql));
             } catch (Exception e) {
                 // Log error but continue processing other queries. Naming the query is
                 // the difference between a fixable message and a mystery: an entity can
@@ -122,7 +142,7 @@ final class QueryMethodFactory {
     }
 
     private static MethodSpec buildMethodForQuery(TypeElement entityType, Query q, boolean reactive,
-            ProcessingEnvironment env) {
+            ProcessingEnvironment env, List<String> constantCql) {
 
         String methodName = q.name();
         String cql = q.cql();
@@ -188,8 +208,10 @@ final class QueryMethodFactory {
         // with duplicate names, and a javac error pointing at generated code rather than
         // at the @Query. The per-occurrence lists below stay as they are, because the
         // argument lists must have one entry per marker.
+        Map<String, TypeName> paramTypes = new LinkedHashMap<>();
         for (String p : new LinkedHashSet<>(paramNames)) {
             TypeName type = resolveParamType(entityType, p, q, env);
+            paramTypes.put(p, type);
             mb.addParameter(type, p);
         }
 
@@ -204,18 +226,31 @@ final class QueryMethodFactory {
             processedCql = replaceBindableParamsWithPositional(cql, bindableParams);
         }
 
+        // A bound :limit is a value like any other, but the server's answer to 0 or a
+        // negative number names neither the method nor the argument. Checked here.
+        for (Map.Entry<String, TypeName> param : paramTypes.entrySet()) {
+            if (isBoundLimit(param.getKey(), q)) {
+                addBoundLimitValidation(mb, param.getKey(), param.getValue(), methodName);
+            }
+        }
+
         // Build query string with validation for structural params
         if (!structuralParams.isEmpty()) {
-            // Add validation for structural parameters
-            for (String sp : structuralParams) {
+            // One guard per distinct name: a name used twice is one parameter, and a
+            // second guard would declare its local a second time.
+            for (String sp : new LinkedHashSet<>(structuralParams)) {
                 addStructuralParamValidation(mb, sp);
             }
 
+            // Interpolate the string that was checked, never the parameter itself: for
+            // anything but a String, String.format calls toString() again, and nothing
+            // makes that return what the guard saw.
             mb.addStatement("String " + QUERY_LOCAL_VARIABLE + " = String.format($S, $L)",
                     processedCql,
-                    String.join(", ", structuralParams));
+                    String.join(", ", structuralParams.stream().map(QueryMethodFactory::checkedLocal).toList()));
         } else {
             mb.addStatement("String " + QUERY_LOCAL_VARIABLE + " = $S", processedCql);
+            constantCql.add(processedCql);
         }
 
         List<String> bindableParamExpressions = new ArrayList<>(bindableParams.size());
@@ -261,14 +296,33 @@ final class QueryMethodFactory {
     // --------------------------------------------------
 
     /**
+     * The local variable holding a structural parameter's checked text. {@code $} cannot
+     * occur in a {@code :name} marker, so this cannot collide with a method parameter.
+     */
+    static String checkedLocal(String paramName) {
+        return paramName + "$cql";
+    }
+
+    /**
      * Emits the guard for a structural parameter.
      * <p>
      * Structural parameters are interpolated into the CQL rather than bound, so this
      * validation is the only thing between the caller's string and the statement. It runs
-     * before the value reaches {@link String#format}.
+     * before the value reaches {@link String#format}, and it checks the very string that
+     * is interpolated ({@link #checkedLocal}), so a value whose {@code toString()} changes
+     * between two calls cannot slip past it.
+     * <p>
+     * Every structural parameter gets a check. {@code order}/{@code orderby}/{@code sort}
+     * must be {@code column ASC|DESC}, {@code limit}/{@code offset} a non-negative integer.
+     * Any other name — reachable through {@code binding = Binding.STRUCTURAL} — must be a
+     * single unquoted identifier: enough for a column name or a keyword such as
+     * {@code ASC}, and nothing that could end the clause it stands in (no whitespace,
+     * quotes, {@code ;}, comments, parentheses or dots). Such a parameter used to be
+     * interpolated with no check at all.
      */
     private static void addStructuralParamValidation(MethodSpec.Builder mb, String paramName) {
         String paramLower = paramName.toLowerCase(Locale.ROOT);
+        String checked = checkedLocal(paramName);
 
         // A null would be interpolated as the literal text "null" and produce a CQL
         // syntax error from the server, far away from the actual mistake.
@@ -278,28 +332,53 @@ final class QueryMethodFactory {
                         + "CQL, not bound, so there is no null to bind.");
         mb.endControlFlow();
 
+        mb.addStatement("String $L = String.valueOf($L)", checked, paramName);
+
+        Pattern pattern;
+        String message;
         if (paramLower.equals("order") || paramLower.equals("orderby") || paramLower.equals("sort")) {
-            // Validate ORDER BY clause format: "column ASC" or "column DESC"
-            mb.beginControlFlow("if (!$L.matches($S))", paramName,
-                    patternForGeneratedMatches(SAFE_ORDER_PATTERN));
-            mb.addStatement(
-                    "throw new $T($S + $L)",
-                    IllegalArgumentException.class,
-                    "Invalid order parameter format (expected 'column ASC/DESC'): ",
-                    paramName);
-            mb.endControlFlow();
+            pattern = SAFE_ORDER_PATTERN;
+            message = "Invalid order parameter format (expected 'column ASC/DESC'): ";
         } else if (paramLower.equals("limit") || paramLower.equals("offset")) {
-            // Validate numeric values
-            mb.addStatement("String $LStr = String.valueOf($L)", paramName, paramName);
-            mb.beginControlFlow("if (!$LStr.matches($S))", paramName,
-                    patternForGeneratedMatches(SAFE_INTEGER_PATTERN));
-            mb.addStatement(
-                    "throw new $T($S + $LStr)",
-                    IllegalArgumentException.class,
-                    "Invalid numeric parameter: ",
-                    paramName);
+            pattern = SAFE_INTEGER_PATTERN;
+            message = "Invalid numeric parameter: ";
+        } else {
+            pattern = SAFE_IDENTIFIER_PATTERN;
+            message = "Invalid structural parameter '" + paramName
+                    + "' (expected a single identifier: letters, digits and underscores, not starting with a digit): ";
+        }
+        mb.beginControlFlow("if (!$L.matches($S))", checked, patternForGeneratedMatches(pattern));
+        mb.addStatement("throw new $T($S + $L)", IllegalArgumentException.class, message, checked);
+        mb.endControlFlow();
+    }
+
+    /**
+     * Emits the guard for a {@code :limit} that is bound to {@code LIMIT ?}.
+     * <p>
+     * CQL's {@code LIMIT} takes an {@code int}, so only {@code Integer} and {@code int}
+     * can be bound to it; anything else would fail in the driver's codec lookup on every
+     * call. {@code Binding.STRUCTURAL} still accepts other types, as before.
+     */
+    private static void addBoundLimitValidation(MethodSpec.Builder mb, String paramName, TypeName type,
+            String methodName) {
+        boolean primitive = TypeName.INT.equals(type);
+        if (!primitive && !ClassName.get(Integer.class).equals(type)) {
+            throw new IllegalArgumentException(
+                    "@Query '" + methodName + "' binds ':" + paramName + "' to CQL LIMIT, which takes an int, but "
+                            + "the parameter is declared as " + type + ". Declare it as Integer or int, or keep "
+                            + "the old interpolation with @Query.Param(name = \"" + paramName
+                            + "\", type = ..., binding = Binding.STRUCTURAL).");
+        }
+        if (!primitive) {
+            mb.beginControlFlow("if ($L == null)", paramName);
+            mb.addStatement("throw new $T($S)", IllegalArgumentException.class,
+                    "Parameter '" + paramName + "' must not be null: CQL LIMIT needs a value.");
             mb.endControlFlow();
         }
+        mb.beginControlFlow("if ($L < 1)", paramName);
+        mb.addStatement("throw new $T($S + $L)", IllegalArgumentException.class,
+                "Parameter '" + paramName + "' must be at least 1, got ", paramName);
+        mb.endControlFlow();
     }
 
     // --------------------------------------------------
@@ -381,16 +460,30 @@ final class QueryMethodFactory {
      * happens to be called {@code sort} or {@code limit} can still be queried.
      */
     static boolean isStructural(String name, Query q) {
+        return switch (bindingOf(name, q)) {
+            case STRUCTURAL -> true;
+            case BOUND -> false;
+            case AUTO -> isStructuralParam(name);
+        };
+    }
+
+    /**
+     * Whether {@code name} is the {@code :limit} of a {@code LIMIT} clause: bound, but
+     * typed {@code Integer} and range-checked. Only under {@code Binding.AUTO}; an
+     * explicit {@code BOUND} makes it an ordinary value (a column that happens to be
+     * called {@code limit}), an explicit {@code STRUCTURAL} keeps the interpolation.
+     */
+    static boolean isBoundLimit(String name, Query q) {
+        return LIMIT_PARAM.equalsIgnoreCase(name) && bindingOf(name, q) == Query.Binding.AUTO;
+    }
+
+    private static Query.Binding bindingOf(String name, Query q) {
         for (Query.Param p : q.paramTypes()) {
             if (p.name().equals(name)) {
-                return switch (p.binding()) {
-                    case STRUCTURAL -> true;
-                    case BOUND -> false;
-                    case AUTO -> isStructuralParam(name);
-                };
+                return p.binding();
             }
         }
-        return isStructuralParam(name);
+        return Query.Binding.AUTO;
     }
 
     /**
@@ -645,6 +738,9 @@ final class QueryMethodFactory {
         // is structural: with binding = BOUND, ':limit' is an ordinary value and its type
         // comes from the entity field like any other.
         String paramLower = paramName.toLowerCase(Locale.ROOT);
+        if (isBoundLimit(paramName, q)) {
+            return ClassName.get(Integer.class);
+        }
         if (isStructural(paramName, q)) {
             if (paramLower.equals("limit") || paramLower.equals("offset")) {
                 return ClassName.get(Integer.class);

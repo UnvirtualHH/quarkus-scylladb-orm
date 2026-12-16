@@ -1,6 +1,7 @@
 package io.quarkiverse.quarkus.scylladb.orm.processor;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 import javax.annotation.processing.ProcessingEnvironment;
@@ -35,7 +36,12 @@ public class RepositoryGenerator {
                 .addModifiers(Modifier.PROTECTED)
                 .build();
 
-        MethodSpec constructor = MethodSpec.constructorBuilder()
+        // Built first: the constructor hands their constant CQL to retainStatements(...).
+        List<String> constantCql = new ArrayList<>();
+        List<MethodSpec> generatedMethods = QueryMethodFactory.buildQueryMethods(entityType, false, processingEnv,
+                constantCql);
+
+        MethodSpec.Builder constructorBuilder = MethodSpec.constructorBuilder()
                 .addAnnotation(Inject.class)
                 .addModifiers(Modifier.PUBLIC)
                 .addParameter(ClassName.get("com.datastax.oss.driver.api.core", "CqlSession"), "session")
@@ -43,8 +49,14 @@ public class RepositoryGenerator {
                 .addParameter(ClassName.get("io.quarkiverse.quarkus.scylladb.orm.repository", "RepositoryRegistry"),
                         "registry")
                 .addStatement("super(session, $S, mapper, registry)",
-                        keyspace != null && !keyspace.isEmpty() ? keyspace + "." + table : table)
-                .build();
+                        keyspace != null && !keyspace.isEmpty() ? keyspace + "." + table : table);
+        if (!constantCql.isEmpty()) {
+            // The @Query statements whose text never changes: their prepared statements
+            // are held for the life of the repository instead of re-prepared after a GC.
+            constructorBuilder.addStatement("retainStatements($L)",
+                    CodeBlock.join(constantCql.stream().map(c -> CodeBlock.of("$S", c)).toList(), ", "));
+        }
+        MethodSpec constructor = constructorBuilder.build();
 
         MethodSpec registerSelf = MethodSpec.methodBuilder("registerSelf")
                 .addAnnotation(ClassName.get("jakarta.annotation", "PostConstruct"))
@@ -75,7 +87,6 @@ public class RepositoryGenerator {
                         // accepting any Object.
                         EntityFields.idType(entityType, processingEnv)));
 
-        List<MethodSpec> generatedMethods = QueryMethodFactory.buildQueryMethods(entityType, false, processingEnv);
         generatedMethods.forEach(repositoryClassBuilder::addMethod);
 
         TypeSpec repositoryClass = repositoryClassBuilder.build();

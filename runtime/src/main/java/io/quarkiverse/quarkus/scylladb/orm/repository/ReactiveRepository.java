@@ -34,6 +34,9 @@ public abstract class ReactiveRepository<T, ID> {
     /** Constant per-entity CQL, derived once from the mapper. */
     private final EntityStatements statements;
 
+    /** The prepared statements this repository holds on to; see {@link PreparedStatements}. */
+    private final PreparedStatements prepared;
+
     /**
      * Required so CDI can subclass this for its client proxy. Leaves every field null,
      * so an instance built through it is unusable — protected to keep it out of reach of
@@ -45,6 +48,7 @@ public abstract class ReactiveRepository<T, ID> {
         this.mapper = null;
         this.registry = null;
         this.statements = null;
+        this.prepared = null;
     }
 
     public ReactiveRepository(
@@ -57,6 +61,23 @@ public abstract class ReactiveRepository<T, ID> {
         this.mapper = mapper;
         this.registry = registry;
         this.statements = mapper != null ? EntityStatements.of(tableName, mapper) : null;
+        this.prepared = new PreparedStatements(session);
+        if (statements != null) {
+            prepared.retain(statements.all());
+        }
+    }
+
+    /**
+     * Declares CQL that this repository runs for its whole lifetime, so its prepared
+     * statements are kept instead of being re-prepared after a GC. Generated repositories
+     * call this from their constructor for every {@code @Query} whose text is fixed; a
+     * hand-written subclass can do the same for its own constant statements.
+     * <p>
+     * Only pass constant text. Anything else goes through the bounded ad-hoc cache on
+     * its own.
+     */
+    protected void retainStatements(String... cql) {
+        prepared.retain(cql);
     }
 
     protected abstract Class<T> getEntityType();
@@ -87,8 +108,7 @@ public abstract class ReactiveRepository<T, ID> {
         if (pkNames.length != 1) {
             return Uni.createFrom().failure(new IllegalStateException("findById requires exactly one partition key."));
         }
-        String cql = String.format("SELECT %s FROM %s WHERE %s = ?", statements.columnList, tableName, pkNames[0]);
-        return executeQueryForOne(cql, id);
+        return executeQueryForOne(statements.findByIdCql, id);
     }
 
     /**
@@ -97,8 +117,7 @@ public abstract class ReactiveRepository<T, ID> {
      * {@link #findAll(Pageable, Sortable)} or a partition-scoped {@code @Query} in production.
      */
     public Multi<T> findAll() {
-        String cql = "SELECT " + statements.columnList + " FROM " + tableName;
-        return executeQueryForList(cql);
+        return executeQueryForList(statements.findAllCql);
     }
 
     /**
@@ -114,7 +133,7 @@ public abstract class ReactiveRepository<T, ID> {
      */
     public Multi<T> findAll(Pageable pageable, Sortable sortable) {
         EntityStatements.rejectSortOnUnrestrictedScan(sortable, "findAll(Pageable, Sortable)");
-        String cql = String.format("SELECT %s FROM %s LIMIT ?", statements.columnList, tableName);
+        String cql = statements.findAllLimitedCql;
 
         return Uni.createFrom().completionStage(() -> prepareAndExecutePaged(cql, pageable, pageable.size()))
                 .onItem().transformToMulti(
@@ -124,7 +143,7 @@ public abstract class ReactiveRepository<T, ID> {
 
     public Uni<Paged<T>> findAllPaged(Pageable pageable, Sortable sortable) {
         EntityStatements.rejectSortOnUnrestrictedScan(sortable, "findAllPaged(Pageable, Sortable)");
-        String cql = String.format("SELECT %s FROM %s", statements.columnList, tableName);
+        String cql = statements.findAllCql;
 
         return Uni.createFrom().completionStage(() -> prepareAndExecutePaged(cql, pageable))
                 .map(this::toPage);
@@ -136,8 +155,7 @@ public abstract class ReactiveRepository<T, ID> {
      * paths in production. Consider maintaining a counter table instead.
      */
     public Uni<Long> count() {
-        String cql = "SELECT COUNT(*) as count FROM " + tableName;
-        return runScalarQuery(cql, row -> row.getLong("count"));
+        return runScalarQuery(statements.countCql, row -> row.getLong("count"));
     }
 
     /**
@@ -149,9 +167,7 @@ public abstract class ReactiveRepository<T, ID> {
         if (pkNames.length != 1) {
             return Uni.createFrom().failure(new IllegalStateException("existsById requires exactly one partition key."));
         }
-        String cql = String.format("SELECT %s FROM %s WHERE %s = ? LIMIT 1",
-                pkNames[0], tableName, pkNames[0]);
-        return runScalarQuery(cql, row -> Boolean.TRUE, id)
+        return runScalarQuery(statements.existsByIdCql, row -> Boolean.TRUE, id)
                 .map(result -> result != null);
     }
 
@@ -160,10 +176,9 @@ public abstract class ReactiveRepository<T, ID> {
      * Uses LIMIT 1 instead of COUNT for optimal ScyllaDB performance.
      */
     public Uni<Boolean> exists(T entity) {
-        String where = statements.requireWhereFullKey(tableName);
-        String cql = String.format("SELECT %s FROM %s WHERE %s LIMIT 1",
-                statements.requireFirstPartitionKey(tableName), tableName, where);
-        return runScalarQuery(cql, row -> Boolean.TRUE, buildKeyParams(entity))
+        statements.requireWhereFullKey(tableName);
+        statements.requireFirstPartitionKey(tableName);
+        return runScalarQuery(statements.existsCql, row -> Boolean.TRUE, buildKeyParams(entity))
                 .map(result -> result != null);
     }
 
@@ -201,20 +216,18 @@ public abstract class ReactiveRepository<T, ID> {
         if (pkNames.length != 1) {
             return Uni.createFrom().failure(new IllegalStateException("deleteById requires exactly one partition key."));
         }
-        String cql = String.format("DELETE FROM %s WHERE %s = ?", tableName, pkNames[0]);
-        return executeUpdate(cql, id);
+        return executeUpdate(statements.deleteByIdCql, id);
     }
 
     public Uni<Void> delete(T entity) {
-        String where = statements.requireWhereFullKey(tableName);
-        String cql = String.format("DELETE FROM %s WHERE %s", tableName, where);
-        return executeUpdate(cql, buildKeyParams(entity));
+        statements.requireWhereFullKey(tableName);
+        return executeUpdate(statements.deleteCql, buildKeyParams(entity));
     }
 
     public Uni<Void> deleteByKeys(Object... keys) {
         String[] pkNames = mapper.getPartitionKeyNames();
         String[] ckNames = mapper.getClusteringKeyNames();
-        String where = statements.requireWhereFullKey(tableName);
+        statements.requireWhereFullKey(tableName);
 
         int expected = pkNames.length + ckNames.length;
         if (keys.length != expected) {
@@ -222,14 +235,13 @@ public abstract class ReactiveRepository<T, ID> {
                     new IllegalArgumentException("Expected " + expected + " key parts, got " + keys.length));
         }
 
-        String cql = String.format("DELETE FROM %s WHERE %s", tableName, where);
-        return executeUpdate(cql, keys);
+        return executeUpdate(statements.deleteCql, keys);
     }
 
     public Uni<T> findByKeys(Object... keys) {
         String[] pkNames = mapper.getPartitionKeyNames();
         String[] ckNames = mapper.getClusteringKeyNames();
-        String where = statements.requireWhereFullKey(tableName);
+        statements.requireWhereFullKey(tableName);
 
         int expected = pkNames.length + ckNames.length;
         if (keys.length != expected) {
@@ -237,8 +249,7 @@ public abstract class ReactiveRepository<T, ID> {
                     "Expected " + expected + " key parts, got " + keys.length));
         }
 
-        String cql = String.format("SELECT %s FROM %s WHERE %s", statements.columnList, tableName, where);
-        return executeQueryForOne(cql, keys);
+        return executeQueryForOne(statements.findByKeysCql, keys);
     }
 
     // ----------------------------------------------------------
@@ -407,7 +418,7 @@ public abstract class ReactiveRepository<T, ID> {
     protected Uni<Void> executeColumnWrite(String cql, String[] columns, Map<String, Object> values,
             Object... keyParams) {
         return Uni.createFrom()
-                .completionStage(() -> session.prepareAsync(cql).toCompletableFuture()
+                .completionStage(() -> prepared.prepareAsync(cql)
                         .thenCompose(ps -> session
                                 .executeAsync(StatementBinder.bindColumns(session, ps, columns, values, keyParams))
                                 .toCompletableFuture()))
@@ -423,14 +434,14 @@ public abstract class ReactiveRepository<T, ID> {
     }
 
     private CompletionStage<AsyncResultSet> prepareAndExecute(boolean idempotent, String cql, Object... params) {
-        return session.prepareAsync(cql).toCompletableFuture().thenCompose(ps -> {
+        return prepared.prepareAsync(cql).thenCompose(ps -> {
             BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(idempotent);
             return session.executeAsync(bound).toCompletableFuture();
         });
     }
 
     private CompletionStage<AsyncResultSet> prepareAndExecutePaged(String cql, Pageable pageable, Object... params) {
-        return session.prepareAsync(cql).toCompletableFuture().thenCompose(ps -> {
+        return prepared.prepareAsync(cql).thenCompose(ps -> {
             // Paged fetches are reads → idempotent.
             BoundStatement bound = StatementBinder.bind(session, ps, params)
                     .setIdempotent(true)
