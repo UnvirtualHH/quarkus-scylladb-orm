@@ -32,7 +32,7 @@ Add the dependency to your `pom.xml`:
 <dependency>
     <groupId>de.prgrm.quarkus-scylladb-orm</groupId>
     <artifactId>quarkus-scylladb-orm</artifactId>
-    <version>2.1.0</version>
+    <version>2.2.0</version>
 </dependency>
 ```
 
@@ -47,7 +47,7 @@ your `@Table` entities:
             <path>
                 <groupId>de.prgrm.quarkus-scylladb-orm</groupId>
                 <artifactId>quarkus-scylladb-orm-processor</artifactId>
-                <version>2.1.0</version>
+                <version>2.2.0</version>
             </path>
         </annotationProcessorPaths>
     </configuration>
