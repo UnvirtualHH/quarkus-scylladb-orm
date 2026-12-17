@@ -671,7 +671,9 @@ final class QueryMethodFactory {
                 } else {
                     mb.returns(TypeName.get(entityType.asType()));
                 }
-                addCall(mb, "querySingle", paramExpressions, true);
+                // Not querySingle: that marks the statement idempotent, and the driver
+                // would retry an LWT that may already have been applied.
+                addCall(mb, "queryConditional", paramExpressions, true);
             }
         }
     }

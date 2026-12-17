@@ -390,15 +390,25 @@ public abstract class Repository<T, ID> {
      * @since 2.2.0
      */
     public boolean queryApplied(String cql, Object... params) {
-        assertBlockingAllowed(cql);
+        ResultSet rs = doExecuteConditional(cql, params);
         try {
-            PreparedStatement ps = prepared.prepare(cql);
-            // Not idempotent: a retried LWT whose first attempt was applied reports false.
-            BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(false);
-            return AppliedColumn.read(session.execute(bound).one());
+            return AppliedColumn.read(rs.one());
         } catch (Exception e) {
             throw new ScyllaQueryException(tableName, cql, params, e);
         }
+    }
+
+    /**
+     * {@link #querySingle(String, Object...)} for a lightweight transaction: the same
+     * row mapping, but the statement is not marked idempotent, so the driver neither
+     * retries it nor runs it speculatively. Used by generated @Query methods whose CQL
+     * is conditional ({@code IF …}) and whose return type is SINGLE or LIST.
+     *
+     * @since 2.2.0
+     */
+    public T queryConditional(String cql, Object... params) {
+        Row row = doExecuteConditional(cql, params).one();
+        return row != null ? mapRow(row) : null;
     }
 
     // ----------------------------------------------------------
@@ -434,8 +444,10 @@ public abstract class Repository<T, ID> {
         assertBlockingAllowed(cql);
         try {
             PreparedStatement ps = prepared.prepare(cql);
-            // Reads are idempotent: safe to retry and to use speculative execution.
-            BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(true);
+            // Reads are idempotent: safe to retry and to use speculative execution. Not so
+            // a statement the server marks as a lightweight transaction: retrying one that
+            // was applied would report it as not applied.
+            BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(!ps.isLWT());
             return session.execute(bound);
         } catch (Exception e) {
             throw new ScyllaQueryException(tableName, cql, params, e);
@@ -447,7 +459,7 @@ public abstract class Repository<T, ID> {
         try {
             PreparedStatement ps = prepared.prepare(cql);
             BoundStatement bound = StatementBinder.bind(session, ps, params)
-                    .setIdempotent(true)
+                    .setIdempotent(!ps.isLWT())
                     .setPageSize(pageable.size());
             if (pageable.pagingState() != null) {
                 bound = bound.setPagingState(PagingState.fromString(pageable.pagingState()));
@@ -472,6 +484,19 @@ public abstract class Repository<T, ID> {
             return session.execute(StatementBinder.bindColumns(session, ps, columns, values, keyParams));
         } catch (Exception e) {
             throw new ScyllaWriteException(tableName, cql, values.values().toArray(), e);
+        }
+    }
+
+    /** A lightweight transaction: never idempotent, failures as {@link ScyllaQueryException}. */
+    private ResultSet doExecuteConditional(String cql, Object... params) {
+        assertBlockingAllowed(cql);
+        try {
+            PreparedStatement ps = prepared.prepare(cql);
+            // Not idempotent: a retried LWT whose first attempt was applied reports false.
+            BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(false);
+            return session.execute(bound);
+        } catch (Exception e) {
+            throw new ScyllaQueryException(tableName, cql, params, e);
         }
     }
 

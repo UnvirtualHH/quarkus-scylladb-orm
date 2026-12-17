@@ -13,6 +13,8 @@ import jakarta.inject.Inject;
 
 import org.junit.jupiter.api.Test;
 
+import com.datastax.oss.driver.api.core.CqlSession;
+
 import io.quarkiverse.quarkus.scylladb.orm.it.model.SchedulerLockBaseReactiveRepository;
 import io.quarkiverse.quarkus.scylladb.orm.it.model.SchedulerLockBaseRepository;
 import io.quarkiverse.quarkus.scylladb.orm.it.util.ScyllaDbTestResource;
@@ -43,6 +45,9 @@ class LightweightTransactionTest {
 
     @Inject
     SchedulerLockBaseReactiveRepository reactiveLocks;
+
+    @Inject
+    CqlSession session;
 
     private static String lockName() {
         return "lock-" + UUID.randomUUID();
@@ -130,6 +135,15 @@ class LightweightTransactionTest {
         }
 
         assertSame(first, retainedStatement(TRY_ACQUIRE_CQL), "the statement was prepared again");
+    }
+
+    @Test
+    void scyllaMarksConditionalStatementsAsLwt() {
+        // The read paths stop marking a statement idempotent when isLWT() says so. That
+        // only helps if the server actually sends the mark, so check it here.
+        assertTrue(session.prepare("UPDATE book SET active = true WHERE id = ? IF EXISTS").isLWT());
+        assertTrue(session.prepare(TRY_ACQUIRE_CQL).isLWT());
+        assertFalse(session.prepare("SELECT id, title, active FROM book WHERE id = ?").isLWT());
     }
 
     private Object retainedStatement(String cql) throws ReflectiveOperationException {

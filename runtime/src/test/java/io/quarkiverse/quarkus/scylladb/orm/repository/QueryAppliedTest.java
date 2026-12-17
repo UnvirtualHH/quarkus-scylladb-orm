@@ -130,6 +130,8 @@ class QueryAppliedTest {
         final AtomicReference<Row> next = new AtomicReference<>();
         final Map<String, AtomicInteger> prepares = new ConcurrentHashMap<>();
         final List<Object> idempotentFlags = new CopyOnWriteArrayList<>();
+        /** What the prepared statements answer to isLWT(), as ScyllaDB's LWT metadata would. */
+        volatile boolean preparedAsLwt;
 
         CqlSession session() {
             return (CqlSession) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { CqlSession.class },
@@ -147,9 +149,11 @@ class QueryAppliedTest {
         }
 
         private PreparedStatement preparedStatement() {
-            return proxy(PreparedStatement.class, (proxy, method, args) -> method.getName().equals("bind")
-                    ? boundStatement()
-                    : defaultAnswer(proxy, PreparedStatement.class, method, args));
+            return proxy(PreparedStatement.class, (proxy, method, args) -> switch (method.getName()) {
+                case "bind" -> boundStatement();
+                case "isLWT" -> preparedAsLwt;
+                default -> defaultAnswer(proxy, PreparedStatement.class, method, args);
+            });
         }
 
         private BoundStatement boundStatement() {

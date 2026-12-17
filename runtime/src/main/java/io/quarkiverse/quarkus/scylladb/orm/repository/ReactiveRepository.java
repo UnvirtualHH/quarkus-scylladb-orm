@@ -281,6 +281,23 @@ public abstract class ReactiveRepository<T, ID> {
     }
 
     /**
+     * {@link #querySingle(String, Object...)} for a lightweight transaction: the same
+     * row mapping, but the statement is not marked idempotent, so the driver neither
+     * retries it nor runs it speculatively. Used by generated @Query methods whose CQL
+     * is conditional ({@code IF …}) and whose return type is SINGLE or LIST.
+     *
+     * @since 2.2.0
+     */
+    public Uni<T> queryConditional(String cql, Object... params) {
+        return Uni.createFrom().completionStage(() -> prepareAndExecute(false, cql, params))
+                .map(rs -> {
+                    Row row = rs.one();
+                    return row != null ? mapper.map(row) : null;
+                })
+                .onFailure().transform(err -> new ScyllaQueryException(tableName, cql, params, err));
+    }
+
+    /**
      * Executes a lightweight transaction ({@code INSERT … IF NOT EXISTS}, {@code UPDATE …
      * IF …}, {@code DELETE … IF …}) and returns its {@code [applied]} column: {@code true}
      * if the condition held and the write was applied. Used by generated @Query methods
@@ -453,16 +470,19 @@ public abstract class ReactiveRepository<T, ID> {
 
     private CompletionStage<AsyncResultSet> prepareAndExecute(boolean idempotent, String cql, Object... params) {
         return prepared.prepareAsync(cql).thenCompose(ps -> {
-            BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(idempotent);
+            // A read is idempotent, unless the server marks the statement as a lightweight
+            // transaction: retrying one that was applied would report it as not applied.
+            BoundStatement bound = StatementBinder.bind(session, ps, params)
+                    .setIdempotent(idempotent && !ps.isLWT());
             return session.executeAsync(bound).toCompletableFuture();
         });
     }
 
     private CompletionStage<AsyncResultSet> prepareAndExecutePaged(String cql, Pageable pageable, Object... params) {
         return prepared.prepareAsync(cql).thenCompose(ps -> {
-            // Paged fetches are reads → idempotent.
+            // Paged fetches are reads → idempotent, unless it is an LWT (see above).
             BoundStatement bound = StatementBinder.bind(session, ps, params)
-                    .setIdempotent(true)
+                    .setIdempotent(!ps.isLWT())
                     .setPageSize(pageable.size());
             if (pageable.pagingState() != null) {
                 bound = bound.setPagingState(PagingState.fromString(pageable.pagingState()));

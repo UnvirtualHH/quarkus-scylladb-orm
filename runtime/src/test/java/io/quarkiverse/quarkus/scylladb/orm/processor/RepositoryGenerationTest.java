@@ -721,6 +721,28 @@ class RepositoryGenerationTest {
         }
 
         @Test
+        void aConditionalSingleOrListIsNotRunAsAnIdempotentRead() {
+            // Both used to call querySingle, which marks the statement idempotent, so the
+            // driver could retry an LWT that had already been applied.
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries({
+                        @Query(name = "touch", cql = "UPDATE sample SET name = :name WHERE id = :id IF EXISTS",
+                                returnType = ReturnType.SINGLE),
+                        @Query(name = "touchAll", cql = "UPDATE sample SET name = :name WHERE id = :id IF EXISTS",
+                                returnType = ReturnType.LIST)
+                    })
+                    """, "");
+
+            assertTrue(result.success(), result.errorText());
+            for (String name : new String[] { "SampleBaseRepository", "SampleBaseReactiveRepository" }) {
+                String repo = result.source(PKG + "." + name);
+                assertTrue(repo.contains("return queryConditional(query, name, id);"), repo);
+                assertFalse(repo.contains("querySingle("), repo);
+            }
+        }
+
+        @Test
         void appliedOnAnUnconditionalStatementIsABuildError() {
             GeneratedSources.Result result = compile("""
                     @Table("sample")
