@@ -360,7 +360,7 @@ class PreparedStatementReuseTest {
                 (proxy, method, args) -> defaultAnswer(proxy, type, method, args));
     }
 
-    private static Object defaultAnswer(Object proxy, Class<?> type, Method method, Object[] args) throws Throwable {
+    static Object defaultAnswer(Object proxy, Class<?> type, Method method, Object[] args) throws Throwable {
         if (method.getDeclaringClass() == Object.class) {
             return switch (method.getName()) {
                 case "equals" -> proxy == args[0];

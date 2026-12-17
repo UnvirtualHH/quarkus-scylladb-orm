@@ -2,13 +2,20 @@ package io.quarkiverse.quarkus.scylladb.orm.processor;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+
+import javax.annotation.processing.Messager;
+import javax.annotation.processing.ProcessingEnvironment;
+import javax.tools.Diagnostic;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import io.quarkiverse.quarkus.scylladb.orm.enums.ReturnType;
 import io.quarkiverse.quarkus.scylladb.orm.mapping.Query;
 
 /**
@@ -163,6 +170,120 @@ class QueryMethodFactoryTest {
         void returningWinsOverConditional() {
             assertFalse(QueryMethodFactory.isConditional("UPDATE t SET a = 1 IF EXISTS RETURNING *"));
             assertTrue(QueryMethodFactory.isReturning("UPDATE t SET a = 1 RETURNING *"));
+        }
+    }
+
+    @Nested
+    @DisplayName("lightweight transactions and their return type")
+    class LightweightTransactions {
+
+        private static final String INSERT_IF_NOT_EXISTS = "INSERT INTO scheduler_locks (name, owner) VALUES (:name, :owner) "
+                + "IF NOT EXISTS USING TTL :ttl";
+        private static final String DELETE_IF_OWNER = "DELETE FROM scheduler_locks WHERE name = :name IF owner = :owner";
+        private static final String UPDATE_IF_EXISTS = "UPDATE scheduler_locks SET owner = :owner WHERE name = :name IF EXISTS";
+        private static final String PLAIN_UPDATE = "UPDATE scheduler_locks SET owner = :owner WHERE name = :name";
+
+        private final List<String> warnings = new ArrayList<>();
+
+        /** A ProcessingEnvironment whose Messager records warnings; nothing else is used. */
+        private ProcessingEnvironment env() {
+            Messager messager = (Messager) Proxy.newProxyInstance(Messager.class.getClassLoader(),
+                    new Class<?>[] { Messager.class }, (proxy, method, args) -> {
+                        if (method.getName().equals("printMessage") && args[0] == Diagnostic.Kind.WARNING) {
+                            warnings.add(args[1].toString());
+                        }
+                        return null;
+                    });
+            return (ProcessingEnvironment) Proxy.newProxyInstance(ProcessingEnvironment.class.getClassLoader(),
+                    new Class<?>[] { ProcessingEnvironment.class },
+                    (proxy, method, args) -> method.getName().equals("getMessager") ? messager : null);
+        }
+
+        private void check(String cql, ReturnType returnType) {
+            QueryMethodFactory.checkReturnTypeOfConditional(null, cql, returnType, false, "tryAcquire", env());
+        }
+
+        @Test
+        void recognisesEveryKindOfConditionalWrite() {
+            assertTrue(QueryMethodFactory.isLightweightTransaction(INSERT_IF_NOT_EXISTS));
+            assertTrue(QueryMethodFactory.isLightweightTransaction(DELETE_IF_OWNER));
+            assertTrue(QueryMethodFactory.isLightweightTransaction(UPDATE_IF_EXISTS));
+            assertFalse(QueryMethodFactory.isLightweightTransaction(PLAIN_UPDATE));
+            assertFalse(QueryMethodFactory.isLightweightTransaction("SELECT * FROM scheduler_locks WHERE name = :name"));
+        }
+
+        @Test
+        void appliedIsAcceptedOnEveryConditionalWrite() {
+            check(INSERT_IF_NOT_EXISTS, ReturnType.APPLIED);
+            check(DELETE_IF_OWNER, ReturnType.APPLIED);
+            check(UPDATE_IF_EXISTS, ReturnType.APPLIED);
+            assertEquals(List.of(), warnings);
+        }
+
+        @Test
+        void appliedWithoutAConditionIsABuildError() {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> check(PLAIN_UPDATE, ReturnType.APPLIED));
+
+            assertTrue(e.getMessage().contains("APPLIED needs an IF / IF NOT EXISTS / IF EXISTS clause"), e.getMessage());
+            assertTrue(e.getMessage().contains("tryAcquire"), e.getMessage());
+        }
+
+        @Test
+        void appliedOnASelectIsABuildError() {
+            assertThrows(IllegalArgumentException.class,
+                    () -> check("SELECT * FROM scheduler_locks WHERE name = :name", ReturnType.APPLIED));
+        }
+
+        @Test
+        void appliedWithAResultClassIsABuildError() {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> QueryMethodFactory.checkReturnTypeOfConditional(null, INSERT_IF_NOT_EXISTS, ReturnType.APPLIED,
+                            true, "tryAcquire", env()));
+
+            assertTrue(e.getMessage().contains("resultClass"), e.getMessage());
+        }
+
+        @Test
+        void scalarOnAConditionalWriteIsABuildErrorThatPointsAtApplied() {
+            // Used to compile, then fail in the codec on every call: column 0 of an LWT
+            // result is the boolean [applied], and SCALAR reads it with getLong(0).
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> check(DELETE_IF_OWNER, ReturnType.SCALAR));
+
+            assertTrue(e.getMessage().contains("ReturnType.APPLIED"), e.getMessage());
+        }
+
+        @Test
+        void scalarOnAnUnconditionalStatementIsStillAllowed() {
+            check("SELECT COUNT(*) FROM scheduler_locks", ReturnType.SCALAR);
+            check(PLAIN_UPDATE, ReturnType.SCALAR);
+        }
+
+        @Test
+        void voidOnAConditionalWriteCompilesWithAWarning() {
+            check(INSERT_IF_NOT_EXISTS, ReturnType.VOID);
+
+            assertEquals(1, warnings.size(), warnings.toString());
+            assertTrue(warnings.get(0).contains("[applied]"), warnings.get(0));
+            assertTrue(warnings.get(0).contains("APPLIED"), warnings.get(0));
+        }
+
+        @Test
+        void voidOnAnUnconditionalWriteDoesNotWarn() {
+            check(PLAIN_UPDATE, ReturnType.VOID);
+
+            assertEquals(List.of(), warnings);
+        }
+
+        @Test
+        void aTtlAfterIfNotExistsIsBoundNotInterpolated() {
+            List<String> names = QueryMethodFactory.extractParamNames(INSERT_IF_NOT_EXISTS);
+
+            assertEquals(List.of("name", "owner", "ttl"), names);
+            assertFalse(QueryMethodFactory.isStructuralParam("ttl"));
+            assertEquals("INSERT INTO scheduler_locks (name, owner) VALUES (?, ?) IF NOT EXISTS USING TTL ?",
+                    QueryMethodFactory.replaceBindableParamsWithPositional(INSERT_IF_NOT_EXISTS, names));
         }
     }
 

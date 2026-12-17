@@ -377,6 +377,30 @@ public abstract class Repository<T, ID> {
         return row != null ? row.getLong(0) : null;
     }
 
+    /**
+     * Executes a lightweight transaction ({@code INSERT … IF NOT EXISTS}, {@code UPDATE …
+     * IF …}, {@code DELETE … IF …}) and returns its {@code [applied]} column: {@code true}
+     * if the condition held and the write was applied. Used by generated @Query methods
+     * with ReturnType.APPLIED.
+     * <p>
+     * The statement is not marked idempotent, so the driver does not retry it. No row or
+     * no {@code [applied]} column fails with a {@link ScyllaQueryException}: it means
+     * the statement was not conditional, and must not read as a granted lock.
+     *
+     * @since 2.2.0
+     */
+    public boolean queryApplied(String cql, Object... params) {
+        assertBlockingAllowed(cql);
+        try {
+            PreparedStatement ps = prepared.prepare(cql);
+            // Not idempotent: a retried LWT whose first attempt was applied reports false.
+            BoundStatement bound = StatementBinder.bind(session, ps, params).setIdempotent(false);
+            return AppliedColumn.read(session.execute(bound).one());
+        } catch (Exception e) {
+            throw new ScyllaQueryException(tableName, cql, params, e);
+        }
+    }
+
     // ----------------------------------------------------------
     // Projection Query Methods
     // ----------------------------------------------------------

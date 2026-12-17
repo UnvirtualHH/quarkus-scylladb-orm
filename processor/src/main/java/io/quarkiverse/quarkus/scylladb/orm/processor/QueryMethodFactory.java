@@ -177,6 +177,8 @@ final class QueryMethodFactory {
         boolean isProjection = resultClassMirror != null
                 && resultClassMirror.getKind() != TypeKind.VOID;
 
+        checkReturnTypeOfConditional(entityType, cql, returnType, isProjection, methodName, env);
+
         // Rows of a non-projection SELECT go through the entity mapper, which reads every
         // mapped column — so the select list has to cover them. Checked here rather than
         // left to fail at runtime.
@@ -379,6 +381,63 @@ final class QueryMethodFactory {
         mb.addStatement("throw new $T($S + $L)", IllegalArgumentException.class,
                 "Parameter '" + paramName + "' must be at least 1, got ", paramName);
         mb.endControlFlow();
+    }
+
+    // --------------------------------------------------
+    // Lightweight transactions
+    // --------------------------------------------------
+
+    /**
+     * Matches the return type against whether the statement is a lightweight
+     * transaction, whose only reliable result is the boolean {@code [applied]} column.
+     * <ul>
+     * <li>{@code APPLIED} needs a conditional statement: anything else has no
+     * {@code [applied]} column to return. It maps no rows, so it takes no
+     * {@code resultClass} either.</li>
+     * <li>{@code SCALAR} on a conditional statement reads {@code [applied]} as a
+     * {@code Long} and fails in the codec on every call. That is knowable now.</li>
+     * <li>{@code VOID} on a conditional statement stays allowed, for writes that do not
+     * care whether they won, but the discarded outcome is worth a warning.</li>
+     * </ul>
+     */
+    static void checkReturnTypeOfConditional(TypeElement entityType, String cql, ReturnType returnType,
+            boolean isProjection, String methodName, ProcessingEnvironment env) {
+        boolean lwt = isLightweightTransaction(cql);
+        if (returnType == ReturnType.APPLIED) {
+            if (!lwt) {
+                throw new IllegalArgumentException(
+                        "@Query '" + methodName + "' uses ReturnType.APPLIED, but its CQL is not a lightweight "
+                                + "transaction: APPLIED needs an IF / IF NOT EXISTS / IF EXISTS clause, which is "
+                                + "what makes the database return the [applied] column.");
+            }
+            if (isProjection) {
+                throw new IllegalArgumentException(
+                        "@Query '" + methodName + "' uses ReturnType.APPLIED together with a resultClass. APPLIED "
+                                + "returns the [applied] column as a boolean and maps no rows; remove resultClass.");
+            }
+        }
+        if (lwt && returnType == ReturnType.SCALAR) {
+            throw new IllegalArgumentException(
+                    "@Query '" + methodName + "' is a lightweight transaction (IF ...) with ReturnType.SCALAR. Its "
+                            + "first column is the boolean [applied], not a number, so reading it as a Long fails at "
+                            + "runtime. Use ReturnType.APPLIED to get whether the write was applied.");
+        }
+        if (lwt && returnType == ReturnType.VOID) {
+            env.getMessager().printMessage(
+                    javax.tools.Diagnostic.Kind.WARNING,
+                    "@Query '" + methodName + "' is a lightweight transaction (IF ...) but returns VOID, so its "
+                            + "[applied] column is discarded and the caller cannot tell whether the condition held. "
+                            + "Use ReturnType.APPLIED if that matters.",
+                    entityType);
+        }
+    }
+
+    /**
+     * A conditional write: the statements whose result carries {@code [applied]}, and the
+     * ones {@link #buildMethodForQuery} routes to the conditional body.
+     */
+    static boolean isLightweightTransaction(String cql) {
+        return !isSelect(cql) && isConditional(cql);
     }
 
     // --------------------------------------------------
@@ -597,6 +656,14 @@ final class QueryMethodFactory {
                     mb.returns(ClassName.get(Long.class));
                 }
                 addCall(mb, "queryScalar", paramExpressions, true);
+            }
+            case APPLIED -> {
+                if (reactive) {
+                    mb.returns(ParameterizedTypeName.get(MUTINY_UNI, ClassName.get(Boolean.class)));
+                } else {
+                    mb.returns(TypeName.BOOLEAN);
+                }
+                addCall(mb, "queryApplied", paramExpressions, true);
             }
             case LIST, SINGLE -> {
                 if (reactive) {

@@ -44,7 +44,7 @@ final class GeneratedSources {
     }
 
     /** The outcome of one processing run. */
-    record Result(Map<String, String> sources, List<String> errors, boolean success) {
+    record Result(Map<String, String> sources, List<String> errors, List<String> warnings, boolean success) {
 
         /** The generated source for a fully qualified class name. */
         String source(String qualifiedName) {
@@ -97,7 +97,12 @@ final class GeneratedSources {
                 .map(d -> d.getMessage(null))
                 .toList();
 
-        return new Result(fileManager.generated, errors, success);
+        List<String> warnings = diagnostics.getDiagnostics().stream()
+                .filter(d -> d.getKind() == Diagnostic.Kind.WARNING || d.getKind() == Diagnostic.Kind.MANDATORY_WARNING)
+                .map(d -> d.getMessage(null))
+                .toList();
+
+        return new Result(fileManager.generated, errors, warnings, success);
     }
 
     /** Convenience for the common single-entity case. */

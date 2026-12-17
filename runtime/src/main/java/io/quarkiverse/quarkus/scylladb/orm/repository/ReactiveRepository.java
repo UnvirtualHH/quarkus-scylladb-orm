@@ -280,6 +280,24 @@ public abstract class ReactiveRepository<T, ID> {
         return runScalarQuery(cql, row -> row.getLong(0), params);
     }
 
+    /**
+     * Executes a lightweight transaction ({@code INSERT … IF NOT EXISTS}, {@code UPDATE …
+     * IF …}, {@code DELETE … IF …}) and returns its {@code [applied]} column: {@code true}
+     * if the condition held and the write was applied. Used by generated @Query methods
+     * with ReturnType.APPLIED.
+     * <p>
+     * The statement is not marked idempotent, so the driver does not retry it. No row or
+     * no {@code [applied]} column fails with a {@link ScyllaQueryException}: it means
+     * the statement was not conditional, and must not read as a granted lock.
+     *
+     * @since 2.2.0
+     */
+    public Uni<Boolean> queryApplied(String cql, Object... params) {
+        return Uni.createFrom().completionStage(() -> prepareAndExecute(false, cql, params))
+                .map(rs -> AppliedColumn.read(rs.one()))
+                .onFailure().transform(err -> new ScyllaQueryException(tableName, cql, params, err));
+    }
+
     // ----------------------------------------------------------
     // Projection Query Methods
     // ----------------------------------------------------------

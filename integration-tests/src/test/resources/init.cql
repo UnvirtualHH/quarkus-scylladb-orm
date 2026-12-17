@@ -69,5 +69,11 @@ payload text,
 created_by text
 );
 
+CREATE TABLE IF NOT EXISTS scheduler_lock (
+name text PRIMARY KEY,
+owner text,
+acquired_at timestamp
+);
+
 CREATE INDEX IF NOT EXISTS person_name_idx ON person (name);
 CREATE INDEX IF NOT EXISTS book_title_idx ON book (title);

@@ -663,4 +663,106 @@ class RepositoryGenerationTest {
             assertTrue(repo.contains("setFullName("), "the setter still follows the Java name:\n" + repo);
         }
     }
+
+    @Nested
+    @DisplayName("ReturnType.APPLIED")
+    class Applied {
+
+        private static final String LOCK_QUERIES = """
+                @Table("sample")
+                @Queries({
+                    @Query(name = "tryClaim",
+                            cql = "INSERT INTO sample (id, name) VALUES (:id, :name) IF NOT EXISTS USING TTL :ttl",
+                            returnType = ReturnType.APPLIED,
+                            paramTypes = @Query.Param(name = "ttl", type = int.class)),
+                    @Query(name = "release", cql = "DELETE FROM sample WHERE id = :id IF name = :name",
+                            returnType = ReturnType.APPLIED),
+                    @Query(name = "rename", cql = "UPDATE sample SET name = :name WHERE id = :id IF EXISTS",
+                            returnType = ReturnType.APPLIED)
+                })
+                """;
+
+        @Test
+        void theBlockingRepositoryReturnsAPrimitiveBoolean() {
+            GeneratedSources.Result result = compile(LOCK_QUERIES, "");
+
+            assertTrue(result.success(), result.errorText());
+            String repo = result.source(PKG + ".SampleBaseRepository");
+            assertTrue(repo.contains("public boolean tryClaim(UUID id, String name, int ttl)"), repo);
+            assertTrue(repo.contains("return queryApplied(query, id, name, ttl);"), repo);
+            assertTrue(repo.contains("public boolean release(UUID id, String name)"), repo);
+            assertTrue(repo.contains("public boolean rename(String name, UUID id)"), repo);
+        }
+
+        @Test
+        void theReactiveRepositoryReturnsAUniOfBoolean() {
+            GeneratedSources.Result result = compile(LOCK_QUERIES, "");
+
+            assertTrue(result.success(), result.errorText());
+            String repo = result.source(PKG + ".SampleBaseReactiveRepository");
+            assertTrue(repo.contains("public Uni<Boolean> tryClaim(UUID id, String name, int ttl)"), repo);
+            assertTrue(repo.contains("return queryApplied(query, id, name, ttl);"), repo);
+            assertTrue(repo.contains("public Uni<Boolean> release(UUID id, String name)"), repo);
+        }
+
+        @Test
+        void theTtlIsABindMarkerAndTheStatementIsRetained() {
+            // :ttl after IF NOT EXISTS is an ordinary value: one prepared statement for
+            // every TTL, held by the repository like any other constant @Query.
+            GeneratedSources.Result result = compile(LOCK_QUERIES, "");
+
+            String repo = result.source(PKG + ".SampleBaseRepository");
+            String cql = "INSERT INTO sample (id, name) VALUES (?, ?) IF NOT EXISTS USING TTL ?";
+            assertTrue(repo.contains("String query = \"" + cql + "\";"), repo);
+            // Once in the method, once in the constructor's retainStatements(...).
+            assertEquals(2, repo.split(java.util.regex.Pattern.quote("\"" + cql + "\""), -1).length - 1, repo);
+            assertTrue(repo.contains("retainStatements("), repo);
+            assertFalse(repo.contains("String.format"), "nothing here is interpolated:\n" + repo);
+        }
+
+        @Test
+        void appliedOnAnUnconditionalStatementIsABuildError() {
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries(@Query(name = "claim", cql = "INSERT INTO sample (id, name) VALUES (:id, :name)",
+                            returnType = ReturnType.APPLIED))
+                    """, "");
+
+            assertFalse(result.success());
+            assertTrue(result.errorText().contains("claim"), result.errorText());
+            assertTrue(result.errorText().contains("APPLIED needs an IF / IF NOT EXISTS / IF EXISTS clause"),
+                    result.errorText());
+        }
+
+        @Test
+        void scalarOnAConditionalStatementIsABuildError() {
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries(@Query(name = "claim", cql = "INSERT INTO sample (id, name) VALUES (:id, :name) IF NOT EXISTS",
+                            returnType = ReturnType.SCALAR))
+                    """, "");
+
+            assertFalse(result.success());
+            assertTrue(result.errorText().contains("ReturnType.APPLIED"), result.errorText());
+        }
+
+        @Test
+        void voidOnAConditionalStatementCompilesWithAWarning() {
+            GeneratedSources.Result result = compile("""
+                    @Table("sample")
+                    @Queries(@Query(name = "claim", cql = "INSERT INTO sample (id, name) VALUES (:id, :name) IF NOT EXISTS",
+                            returnType = ReturnType.VOID))
+                    """, "");
+
+            assertTrue(result.success(), result.errorText());
+            assertTrue(result.source(PKG + ".SampleBaseRepository").contains("public void claim(UUID id, String name)"));
+            // Once per generated repository, blocking and reactive: both run the same
+            // check. javac may add warnings of its own (source version), so filter.
+            java.util.List<String> lwtWarnings = result.warnings().stream()
+                    .filter(w -> w.contains("@Query 'claim'"))
+                    .toList();
+            assertEquals(2, lwtWarnings.size(), result.warnings().toString());
+            assertTrue(lwtWarnings.get(0).contains("[applied]"), lwtWarnings.get(0));
+        }
+    }
 }
